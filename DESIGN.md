@@ -128,7 +128,17 @@ the box from a laptop, over WireGuard, with no jump host or wrapper.
 A lease can be renewed. When a lease expires, the account and its data are
 wiped from the box. Files on the global filesystem are never wiped; they
 outlive the lease. Several members can hold leases on one box. When the last
-lease on a box ends, the box returns to its default of no SSH.
+lease on a box ends, the box stops listening for SSH.
+
+### Admin host access
+
+Admins are members flagged as admin, identified by the same SSH keys; a
+cluster has one to three. A worker has no standing admin access: an admin
+checks out a privileged login through the same lease mechanism. Control-plane
+nodes keep standing admin SSH as the recovery anchor, because granting a
+lease needs a working control plane. A worker too broken to apply a lease is
+recovered through its provider's console or reinstalled; a home box may need
+a physical reset.
 
 ### Public ingress
 
@@ -141,10 +151,11 @@ attaches a custom domain.
 - The only internet-facing ports are 80/443 on ingress nodes. Everything
   else, including the SSH gateway and dev logins, is reachable only over the
   tailnet.
-- By default no box accepts SSH. A control-plane node accepts only the
-  restricted SSH that carries the CLI.
-- A box accepts SSH logins only while it holds a lease, and only for leased
-  non-root accounts. An expired lease leaves no account or data on the box.
+- By default a worker listens for no SSH at all. A control-plane node
+  accepts only the restricted SSH that carries the CLI, plus admin logins.
+- Otherwise a box accepts SSH logins only while it holds a lease, and only
+  for the leased accounts. Member leases are non-root. An expired lease
+  leaves no account or data on the box.
 - Cluster secrets and etcd exist only on promoted control-plane nodes.
 - Quotas and queue admission bound every member's resource use.
 
@@ -159,6 +170,10 @@ attaches a custom domain.
 - **Member devices on the overlay:** A compromised laptop sits on the cluster
   network, with SSH key authentication as the remaining gate. Direct `ssh`
   and `scp` are worth this.
+- **No standing admin access to workers:** A worker whose agent is down
+  cannot grant a lease, so some failures cost a console session, a reinstall
+  with storage re-replication, or a trip to a home box. Nothing listening by
+  default is worth this.
 - **Logins on cluster nodes:** A leased login is a real account on a machine
   that also runs cluster workloads. Its processes run outside Kubernetes
   scheduling and quotas, and a local privilege escalation compromises the
@@ -179,5 +194,3 @@ attaches a custom domain.
   highest-risk choice in the stack.
 - **No workload sandboxing:** Containers run on the standard runtime, so a
   container escape compromises its node. This matches the trust model.
-- **Relayed API traffic:** All user API traffic passes through the gateway,
-  which trades throughput for a single authentication point.
