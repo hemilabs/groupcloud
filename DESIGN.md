@@ -121,13 +121,14 @@ A developer checks out a login the way a reader checks out a library book.
 The member requests a lease for a number of days and says where: any box, a
 box in a region, one of the member's own boxes, or a specific box. The
 cluster picks a matching box and creates a non-root account for that member
-on it, with the global filesystem mounted. The member runs plain `ssh` and
-`scp` against the box from a laptop, over WireGuard, with no jump host or
-wrapper.
+on it, with the global filesystem mounted. Any box can hold leases,
+control-plane nodes included. The member runs plain `ssh` and `scp` against
+the box from a laptop, over WireGuard, with no jump host or wrapper.
 
 A lease can be renewed. When a lease expires, the account and its data are
-wiped from the box. Several members can hold leases on one box. When the
-last lease on a box ends, the box returns to its default of no SSH.
+wiped from the box. Files on the global filesystem are never wiped; they
+outlive the lease. Several members can hold leases on one box. When the last
+lease on a box ends, the box returns to its default of no SSH.
 
 ### Public ingress
 
@@ -143,7 +144,7 @@ attaches a custom domain.
 - By default no box accepts SSH. A control-plane node accepts only the
   restricted SSH that carries the CLI.
 - A box accepts SSH logins only while it holds a lease, and only for leased
-  non-root accounts. An expired lease leaves no account or data behind.
+  non-root accounts. An expired lease leaves no account or data on the box.
 - Cluster secrets and etcd exist only on promoted control-plane nodes.
 - Quotas and queue admission bound every member's resource use.
 
@@ -161,7 +162,8 @@ attaches a custom domain.
 - **Logins on cluster nodes:** A leased login is a real account on a machine
   that also runs cluster workloads. Its processes run outside Kubernetes
   scheduling and quotas, and a local privilege escalation compromises the
-  node. This matches the trust model.
+  node. On a control-plane node, that means the cluster. This matches the
+  trust model.
 - **Two credentials per member:** A tailnet login and an SSH key. The tailnet
   login grants reachability; the SSH key grants access.
 - **Auto-admitted nodes:** A compromised member account can add a hostile
