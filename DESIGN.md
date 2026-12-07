@@ -63,10 +63,10 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
 - **`groupcloud` CLI:** The single tool for members and admins. Opens an SSH
   tunnel to the gateway and presents the Kubernetes API locally, so `kubectl`
   and Helm work unchanged.
-- **`groupcloudd`:** One in-cluster daemon. Hosts the SSH gateway and a few
-  reconcile loops over custom resources for users, node ownership, and
-  leases. Mints node join snippets. Its per-node agent applies leases to a
-  box: it creates and removes accounts and opens and closes SSH.
+- **`groupcloudd`:** One in-cluster daemon with a per-node agent. The daemon
+  hosts the SSH gateway, mints node join snippets, and reconciles users, node
+  ownership, leases, storage pool membership, and tailnet policy. The agent
+  applies leases and upgrades on its box.
 - **Join script:** The cloud-init payload that turns a fresh vendor install
   into a worker.
 - **Ansible playbooks:** Create the cluster, configure control-plane hosts,
@@ -79,24 +79,37 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
 An admin runs the playbooks against the first machines. The control plane is
 one or three k3s servers with embedded etcd on nodes the admin promotes.
 Control-plane nodes sit in one low-latency datacenter region, never at a home
-site, because etcd needs a stable quorum and holds every cluster secret.
+site, because etcd needs a stable quorum and holds every cluster secret. They
+are full members by default, with member workloads, pooled storage, and
+leases; an admin can dedicate them to the control plane as the cluster grows.
 
-### Node join
+### Node join and leave
 
-A member requests a join snippet from the CLI. `groupcloudd` returns a
-single-use, short-lived snippet bound to that member. The member pastes it
-into the vendor's cloud-init field on a fresh OS install. The script hardens
-the host, removes vendor and contributor credentials, closes SSH, joins the
+A member requests a join snippet from the CLI and declares the node's site.
+`groupcloudd` returns a single-use, short-lived snippet bound to that member,
+carrying the cluster and tailnet enrollment credentials. The member pastes it
+into the vendor's cloud-init field on a fresh OS install, or runs it by hand
+where no such field exists, as on a home machine. The script hardens the
+host, removes vendor and contributor credentials, closes SSH, joins the
 tailnet, wipes and pools the data disks, and starts the k3s agent. The node
 is admitted automatically and labeled with its owner and site.
 
-### User access
+An owner or admin retires a node, which drains its workloads and moves its
+storage off first. A node that vanishes is removed automatically after a
+grace period, and its data is re-replicated elsewhere.
+
+### Member access
 
 An admin invites each member to the tailnet and registers the member's SSH
 public key. Member devices join the tailnet, and all member access travels
 over it. The CLI tunnels the standard Kubernetes API through the SSH gateway,
 which maps the key to a Kubernetes user. The Kubernetes API server is never
-exposed to the internet.
+exposed to the internet. Members run ordinary containers freely; only admins
+run pods with host privileges, host filesystems, or host networking.
+
+When a member leaves the group, access, leases, and workloads end at once and
+the member's nodes are retired. The member's data on the global filesystem
+is deleted after a retention period.
 
 ### Scheduling and quotas
 
@@ -104,16 +117,23 @@ Each member has a namespace with a resource quota. Kueue admits both batch
 jobs and long-running services. Every owner's nodes form a capacity pool:
 the owner's workloads prefer it and reclaim it by preemption, and idle
 capacity is lent to the group. Usage and contribution are metered and
-visible. There are no credits and no enforced give-and-take ratio.
+visible. Storage use is metered but not capped. There are no credits and no
+enforced give-and-take ratio.
 
 ### Storage
 
 Every node runs Garage and exports its data disks, minus a slice kept for
-local scratch. Garage keeps three replicas in distinct zones. Zones follow
-sites, and all home nodes share one zone, so at most one replica rests on home
-hardware. JuiceFS layers the global filesystem over a Garage bucket and
-encrypts file data client-side, so a node operator with physical access
-cannot read it. JuiceFS metadata lives on the control-plane nodes.
+local scratch. Garage keeps three replicas on distinct nodes and spreads them
+across sites. Once the cluster spans three sites, each replica sits in a
+different one; all home nodes count as one site, so at most one replica
+rests on home hardware. `groupcloudd` adds and removes nodes from the pool.
+
+JuiceFS layers the global filesystem over a Garage bucket and encrypts file
+data before it reaches the pool. Its metadata database lives on the
+control-plane nodes, replicated when there are three. Metadata and etcd
+snapshots are written regularly into the pool, so losing the control plane
+does not lose the filesystem. The design fixes these requirements, not the
+database engine.
 
 ### Dev logins
 
@@ -121,14 +141,16 @@ A developer checks out a login the way a reader checks out a library book.
 The member requests a lease for a number of days and says where: any box, a
 box in a region, one of the member's own boxes, or a specific box. The
 cluster picks a matching box and creates a non-root account for that member
-on it, with the global filesystem mounted. Any box can hold leases,
-control-plane nodes included. The member runs plain `ssh` and `scp` against
-the box from a laptop, over WireGuard, with no jump host or wrapper.
+on it, with the global filesystem mounted. A member's account has the same
+identity on every box, so file ownership stays consistent. Any box can hold
+leases, control-plane nodes included. The member runs plain `ssh` and `scp`
+against the box from a laptop, over WireGuard, with no jump host or wrapper.
 
 A lease can be renewed. When a lease expires, the account and its data are
-wiped from the box. Files on the global filesystem are never wiped; they
-outlive the lease. Several members can hold leases on one box. When the last
-lease on a box ends, the box returns to its default SSH state.
+wiped from the box, even if the box is cut off from the control plane. Files
+on the global filesystem are never wiped; they outlive the lease. Several
+members can hold leases on one box. When the last lease on a box ends, the
+box returns to its default SSH state.
 
 ### Admin host access
 
@@ -139,6 +161,13 @@ nodes keep standing admin SSH as the recovery anchor, because granting a
 lease needs a working control plane. A worker too broken to apply a lease is
 recovered through its provider's console or reinstalled; a home box may need
 a physical reset.
+
+### Upgrades
+
+Routine upgrades need no logins. Workers apply OS security updates on their
+own. k3s and groupcloud's node software roll out through Kubernetes and the
+per-node agent. Ansible upgrades control-plane hosts and in-cluster
+components.
 
 ### Public ingress
 
@@ -151,13 +180,19 @@ attaches a custom domain.
 - The only internet-facing ports are 80/443 on ingress nodes. Everything
   else, including the SSH gateway and dev logins, is reachable only over the
   tailnet.
+- Member devices reach everything on the tailnet. Nodes and pods cannot open
+  connections to member devices.
 - By default a worker listens for no SSH at all. A control-plane node
   accepts only the restricted SSH that carries the CLI, plus admin logins.
 - Otherwise a box accepts SSH logins only while it holds a lease, and only
-  for the leased accounts. Member leases are non-root. An expired lease
-  leaves no account or data on the box.
-- Cluster secrets and etcd exist only on promoted control-plane nodes.
-- Quotas and queue admission bound every member's resource use.
+  for the leased accounts. An expired lease leaves no account or data on the
+  box.
+- No member has root on a box: member leases are non-root, and member pods
+  get no host privileges.
+- etcd and Kubernetes secrets exist only on control-plane nodes. The storage
+  pool's keys exist on every node.
+- Quotas and queue admission bound every member's Kubernetes compute. Admins
+  set the quotas.
 
 ## Accepted trade-offs
 
@@ -167,28 +202,28 @@ attaches a custom domain.
 - **Tailscale dependency:** A third party coordinates overlay keys, gates
   all member access, and charges per member and per device. Self-hosting a
   coordinator is rejected as more to operate.
-- **Member devices on the overlay:** A compromised laptop sits on the cluster
-  network, with SSH key authentication as the remaining gate. Direct `ssh`
-  and `scp` are worth this.
+- **Member devices on the overlay:** A compromised laptop reaches every
+  node's network services and usually holds its member's SSH key. Direct
+  `ssh` and `scp` are worth this.
 - **No standing admin access to workers:** A worker whose agent is down
   cannot grant a lease, so some failures cost a console session, a reinstall
   with storage re-replication, or a trip to a home box. Nothing listening by
   default is worth this.
-- **Logins on cluster nodes:** A leased login is a real account on a machine
-  that also runs cluster workloads. Its processes run outside Kubernetes
-  scheduling and quotas, and a local privilege escalation compromises the
-  node. On a control-plane node, that means the cluster. This matches the
-  trust model.
+- **Shared machines, no sandboxing:** Leases and member containers run on
+  the machines that hold the pool and, by default, etcd. Lease processes sit
+  outside scheduling and quotas. A local privilege escalation or container
+  escape compromises the node; on a control-plane node, that means the
+  cluster. This matches the trust model.
 - **Auto-admitted nodes:** A compromised member account can add a hostile
-  worker. Single-use snippets, owner attribution, the promoted-only control
-  plane, and storage zoning limit the damage.
+  worker. Every node holds the pool's keys, so that worker can read and
+  damage pooled data, and a falsely declared site weakens replica spread.
+- **Uncapped storage:** A runaway job can fill the pool for everyone.
+  Metering shows who; people settle it.
 - **Replication cost:** The pool stores three copies and offers no erasure
-  coding. Ceph and Longhorn are rejected because they require low-latency
-  links.
+  coding, and below three sites some replicas share a site. Ceph and Longhorn
+  are rejected because they require low-latency links.
 - **Filesystem latency:** Each metadata operation costs a round trip to the
   control plane, so build trees and databases belong on local scratch.
 - **Storage maturity:** Garage targets tens of terabytes per cluster, and
   the JuiceFS-on-Garage pairing has little field history. This is the
   highest-risk choice in the stack.
-- **No workload sandboxing:** Containers run on the standard runtime, so a
-  container escape compromises its node. This matches the trust model.
