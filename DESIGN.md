@@ -66,7 +66,7 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
   and Helm work unchanged.
 - **`groupcloudd`:** One in-cluster daemon. Hosts the SSH gateway and a few
   reconcile loops over custom resources for users, node ownership, and dev
-  boxes. Mints node join snippets and maintains tailnet access rules.
+  boxes. Mints node join snippets.
 - **Join script:** The cloud-init payload that turns a fresh vendor install
   into a worker.
 - **Ansible playbooks:** Create the cluster, configure control-plane hosts,
@@ -95,9 +95,8 @@ automatically and labeled with its owner and site.
 An admin invites each member to the tailnet and registers the member's SSH
 public key. Member devices join the tailnet, and all member access travels
 over it. The CLI tunnels the standard Kubernetes API through the SSH gateway,
-which maps the key to a Kubernetes user. RBAC confines each member to their
-own namespace. The Kubernetes API server is never exposed to the internet or
-directly to members.
+which maps the key to a Kubernetes user. The Kubernetes API server is never
+exposed to the internet.
 
 ### Scheduling and quotas
 
@@ -118,12 +117,13 @@ cannot read it. JuiceFS metadata lives on the control-plane nodes.
 
 ### Dev boxes
 
-A member requests a dev box with a lifetime. `groupcloudd` runs it as a
-non-root pod with an SSH server, the global filesystem mounted, and the
-member's key authorized. Each dev box joins the tailnet as its own device
-with a stable name, so the member runs plain `ssh` and `scp` against it from
-a laptop, over WireGuard, with no jump host or wrapper. `groupcloudd` deletes
-the box when it expires.
+A member requests a dev box with a lifetime. `groupcloudd` runs it as a pod
+with an SSH server and the global filesystem mounted. Each dev box joins the
+tailnet as its own device with a stable name, so members run plain `ssh` and
+`scp` against it from a laptop, over WireGuard, with no jump host or
+wrapper. Members log in with their registered SSH keys, as non-root users
+under their groupcloud logins, and are not limited to boxes they requested.
+`groupcloudd` deletes the box when it expires.
 
 ### Public ingress
 
@@ -136,13 +136,9 @@ attaches a custom domain.
 - The only internet-facing ports are 80/443 on ingress nodes. Everything
   else, including the SSH gateway and dev boxes, is reachable only over the
   tailnet.
-- Tailnet access rules confine a member's devices to the SSH gateway and
-  that member's own dev boxes. Member devices cannot reach node hosts.
 - No contributor has a shell on any node, including their own. Admins reach
   hosts only over the tailnet.
 - Cluster secrets and etcd exist only on promoted control-plane nodes.
-- Workloads run non-root in user namespaces under the restricted pod
-  security standard, with default-deny network policy between namespaces.
 - Quotas and queue admission bound every member's resource use.
 
 ## Accepted trade-offs
@@ -154,8 +150,8 @@ attaches a custom domain.
   all member access, and charges per member and per device. Self-hosting a
   coordinator is rejected as more to operate.
 - **Member devices on the overlay:** A compromised laptop sits on the cluster
-  network. Access rules and SSH key authentication limit it to that member's
-  dev boxes and API permissions. Direct `ssh` and `scp` are worth this.
+  network, with SSH key authentication as the remaining gate. Direct `ssh`
+  and `scp` are worth this.
 - **Two credentials per member:** A tailnet login and an SSH key. The tailnet
   login grants reachability; the SSH key grants access.
 - **Auto-admitted nodes:** A compromised member account can add a hostile
@@ -169,7 +165,7 @@ attaches a custom domain.
 - **Storage maturity:** Garage targets tens of terabytes per cluster, and
   the JuiceFS-on-Garage pairing has little field history. This is the
   highest-risk choice in the stack.
-- **No sandboxed runtime:** A kernel exploit in a container compromises its
-  node. This matches the trust model.
+- **No workload sandboxing:** Containers run on the standard runtime, so a
+  container escape compromises its node. This matches the trust model.
 - **Relayed API traffic:** All user API traffic passes through the gateway,
   which trades throughput for a single authentication point.
