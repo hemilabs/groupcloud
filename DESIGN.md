@@ -128,7 +128,7 @@ the box from a laptop, over WireGuard, with no jump host or wrapper.
 A lease can be renewed. When a lease expires, the account and its data are
 wiped from the box. Files on the global filesystem are never wiped; they
 outlive the lease. Several members can hold leases on one box. When the last
-lease on a box ends, the box stops listening for SSH.
+lease on a box ends, the box returns to its default SSH state.
 
 ### Admin host access
 
@@ -179,8 +179,6 @@ attaches a custom domain.
   scheduling and quotas, and a local privilege escalation compromises the
   node. On a control-plane node, that means the cluster. This matches the
   trust model.
-- **Two credentials per member:** A tailnet login and an SSH key. The tailnet
-  login grants reachability; the SSH key grants access.
 - **Auto-admitted nodes:** A compromised member account can add a hostile
   worker. Single-use snippets, owner attribution, the promoted-only control
   plane, and storage zoning limit the damage.
