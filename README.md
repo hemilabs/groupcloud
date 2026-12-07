@@ -3,7 +3,7 @@
 groupcloud lets a mostly-trusted group — a company or a circle of friends —
 pool their machines into one global Kubernetes cluster. Members contribute
 rented dedicated servers, idle cloud instances, and home GPU boxes, and
-everyone runs jobs, services, and dev boxes on the combined capacity.
+everyone runs jobs, services, and dev logins on the combined capacity.
 
 Idle hardware is common: a server rented for a year and used occasionally, a
 GPU workstation busy only during work hours. groupcloud turns that capacity
@@ -23,7 +23,8 @@ architecture.
    pool.
 3. Members join the cluster's Tailscale network and register an SSH public
    key with the admin. They submit work with the `groupcloud` CLI or plain
-   `kubectl`, and reach their dev boxes directly with `ssh` and `scp`.
+   `kubectl`, and check out dev logins they reach directly with `ssh` and
+   `scp`.
 
 ## Goals
 
@@ -33,8 +34,10 @@ architecture.
 - Contributed storage forms a replicated global pool with a shared
   filesystem and an S3 endpoint.
 - Batch jobs, long-running services, and public ingress.
-- Time-limited dev boxes that members reach from a laptop with plain `ssh`
-  and `scp`.
+- Dev logins checked out like library books: a developer leases a non-root
+  login for a set number of days on any box, a box in a region, one of their
+  own boxes, or a specific box, renews it as needed, and uses plain `ssh`
+  and `scp` from a laptop.
 - Per-member quotas and metering that contain a runaway job or a compromised
   account.
 

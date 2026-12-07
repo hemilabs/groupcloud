@@ -34,7 +34,7 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
          | datacenter  |      | public IP   |      | home, NAT   |
          | k3s agent   |      | + ingress   |      | + GPU       |
          | Garage disk |      | Garage disk |      | Garage disk |
-         | dev boxes   |      | dev boxes   |      | dev boxes   |
+         | dev logins  |      | dev logins  |      | dev logins  |
          +-------------+      +-------------+      +-------------+
                                      ^
                   internet, 80/443 --+
@@ -47,7 +47,6 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
 | Node OS | Stock Debian or Ubuntu LTS vendor image, configured by cloud-init | Identical flow at every provider; no reimaging |
 | Kubernetes | k3s | Agents dial out, so NAT nodes need no inbound port; expiring join tokens |
 | Overlay | Tailscale (SaaS) | Joins nodes and member devices; NAT traversal with relay fallback; no coordinator to operate |
-| Dev box access | Tailscale Kubernetes operator | Puts each dev box on the tailnet under its own name |
 | Pod network | flannel over the tailnet | k3s default; encryption comes from the overlay |
 | Durable pool, S3 | Garage | Built for WAN links and node churn; zone-aware replication |
 | Shared filesystem | JuiceFS on a Garage bucket | POSIX and shared volumes over the pool |
@@ -65,8 +64,9 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
   tunnel to the gateway and presents the Kubernetes API locally, so `kubectl`
   and Helm work unchanged.
 - **`groupcloudd`:** One in-cluster daemon. Hosts the SSH gateway and a few
-  reconcile loops over custom resources for users, node ownership, and dev
-  boxes. Mints node join snippets.
+  reconcile loops over custom resources for users, node ownership, and
+  leases. Mints node join snippets. Its per-node agent applies leases to a
+  box: it creates and removes accounts and opens and closes SSH.
 - **Join script:** The cloud-init payload that turns a fresh vendor install
   into a worker.
 - **Ansible playbooks:** Create the cluster, configure control-plane hosts,
@@ -86,9 +86,9 @@ site, because etcd needs a stable quorum and holds every cluster secret.
 A member requests a join snippet from the CLI. `groupcloudd` returns a
 single-use, short-lived snippet bound to that member. The member pastes it
 into the vendor's cloud-init field on a fresh OS install. The script hardens
-the host, removes vendor and contributor credentials, joins the tailnet, wipes
-and pools the data disks, and starts the k3s agent. The node is admitted
-automatically and labeled with its owner and site.
+the host, removes vendor and contributor credentials, closes SSH, joins the
+tailnet, wipes and pools the data disks, and starts the k3s agent. The node
+is admitted automatically and labeled with its owner and site.
 
 ### User access
 
@@ -115,15 +115,19 @@ hardware. JuiceFS layers the global filesystem over a Garage bucket and
 encrypts file data client-side, so a node operator with physical access
 cannot read it. JuiceFS metadata lives on the control-plane nodes.
 
-### Dev boxes
+### Dev logins
 
-A member requests a dev box with a lifetime. `groupcloudd` runs it as a pod
-with an SSH server and the global filesystem mounted. Each dev box joins the
-tailnet as its own device with a stable name, so members run plain `ssh` and
-`scp` against it from a laptop, over WireGuard, with no jump host or
-wrapper. Members log in with their registered SSH keys, as non-root users
-under their groupcloud logins, and are not limited to boxes they requested.
-`groupcloudd` deletes the box when it expires.
+A developer checks out a login the way a reader checks out a library book.
+The member requests a lease for a number of days and says where: any box, a
+box in a region, one of the member's own boxes, or a specific box. The
+cluster picks a matching box and creates a non-root account for that member
+on it, with the global filesystem mounted. The member runs plain `ssh` and
+`scp` against the box from a laptop, over WireGuard, with no jump host or
+wrapper.
+
+A lease can be renewed. When a lease expires, the account and its data are
+wiped from the box. Several members can hold leases on one box. When the
+last lease on a box ends, the box returns to its default of no SSH.
 
 ### Public ingress
 
@@ -134,10 +138,12 @@ attaches a custom domain.
 ## Security invariants
 
 - The only internet-facing ports are 80/443 on ingress nodes. Everything
-  else, including the SSH gateway and dev boxes, is reachable only over the
+  else, including the SSH gateway and dev logins, is reachable only over the
   tailnet.
-- No contributor has a shell on any node, including their own. Admins reach
-  hosts only over the tailnet.
+- By default no box accepts SSH. A control-plane node accepts only the
+  restricted SSH that carries the CLI.
+- A box accepts SSH logins only while it holds a lease, and only for leased
+  non-root accounts. An expired lease leaves no account or data behind.
 - Cluster secrets and etcd exist only on promoted control-plane nodes.
 - Quotas and queue admission bound every member's resource use.
 
@@ -152,6 +158,10 @@ attaches a custom domain.
 - **Member devices on the overlay:** A compromised laptop sits on the cluster
   network, with SSH key authentication as the remaining gate. Direct `ssh`
   and `scp` are worth this.
+- **Logins on cluster nodes:** A leased login is a real account on a machine
+  that also runs cluster workloads. Its processes run outside Kubernetes
+  scheduling and quotas, and a local privilege escalation compromises the
+  node. This matches the trust model.
 - **Two credentials per member:** A tailnet login and an SSH key. The tailnet
   login grants reachability; the SSH key grants access.
 - **Auto-admitted nodes:** A compromised member account can add a hostile
