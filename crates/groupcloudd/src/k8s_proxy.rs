@@ -230,6 +230,7 @@ impl K8sImpersonationProxy {
         }
         upstream = upstream
             .header("Impersonate-User", &member.spec.username)
+            .header("Impersonate-Group", "system:authenticated")
             .header("Impersonate-Group", "groupcloud:members");
         if member.spec.admin {
             upstream = upstream.header("Impersonate-Group", "groupcloud:admins");

@@ -8,7 +8,9 @@ use groupcloud_types::{
 use k8s_openapi::api::core::v1::{
     Namespace, Node, Pod, ResourceQuota, ResourceQuotaSpec as K8sQuotaSpec,
 };
-use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleBinding, RoleRef, Subject};
+use k8s_openapi::api::rbac::v1::{
+    ClusterRole, ClusterRoleBinding, PolicyRule, RoleBinding, RoleRef, Subject,
+};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
@@ -105,6 +107,32 @@ impl StateStore for KubeStateStore {
             let name = crd.metadata.name.clone().unwrap_or_default();
             crds.patch(&name, &ss, &Patch::Apply(&crd)).await?;
             info!(crd = %name, "applied CRD");
+        }
+        // Wait for all freshly registered CRDs to become Established so immediate API calls
+        // do not encounter 429 "storage is (re)initializing" on a brand-new k3s server.
+        for name in [
+            "members.groupcloud.io",
+            "jointokens.groupcloud.io",
+            "managednodes.groupcloud.io",
+            "leases.groupcloud.io",
+        ] {
+            for _ in 0..30 {
+                if let Ok(obj) = crds.get(name).await {
+                    let established = obj
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.conditions.as_ref())
+                        .is_some_and(|conds| {
+                            conds
+                                .iter()
+                                .any(|c| c.type_ == "Established" && c.status == "True")
+                        });
+                    if established {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
         }
         Ok(())
     }
@@ -317,7 +345,85 @@ impl StateStore for KubeStateStore {
             .patch("groupcloud-quota", &ss, &Patch::Apply(&quota))
             .await?;
 
-        // 3. Namespace-scoped RoleBinding granting `edit` to the member inside `gc-<member>`.
+        // 3. Ensure explicit `groupcloud-member` ClusterRole exists (avoids waiting on
+        //    kube-controller-manager aggregation of built-in `edit` and defines exact member perms).
+        let cluster_role_api: Api<ClusterRole> = Api::all(self.client.clone());
+        let rw_verbs = vec![
+            "get".to_string(),
+            "list".to_string(),
+            "watch".to_string(),
+            "create".to_string(),
+            "update".to_string(),
+            "patch".to_string(),
+            "delete".to_string(),
+        ];
+        let member_cr = ClusterRole {
+            metadata: kube::api::ObjectMeta {
+                name: Some("groupcloud-member".to_string()),
+                ..Default::default()
+            },
+            rules: Some(vec![
+                PolicyRule {
+                    api_groups: Some(vec![String::new()]),
+                    resources: Some(vec![
+                        "pods".to_string(),
+                        "pods/attach".to_string(),
+                        "pods/exec".to_string(),
+                        "pods/log".to_string(),
+                        "pods/portforward".to_string(),
+                        "pods/status".to_string(),
+                        "services".to_string(),
+                        "endpoints".to_string(),
+                        "configmaps".to_string(),
+                        "secrets".to_string(),
+                        "persistentvolumeclaims".to_string(),
+                        "events".to_string(),
+                        "serviceaccounts".to_string(),
+                    ]),
+                    verbs: rw_verbs.clone(),
+                    ..Default::default()
+                },
+                PolicyRule {
+                    api_groups: Some(vec![String::new()]),
+                    resources: Some(vec![
+                        "resourcequotas".to_string(),
+                        "limitranges".to_string(),
+                    ]),
+                    verbs: vec!["get".to_string(), "list".to_string(), "watch".to_string()],
+                    ..Default::default()
+                },
+                PolicyRule {
+                    api_groups: Some(vec!["apps".to_string()]),
+                    resources: Some(vec![
+                        "deployments".to_string(),
+                        "deployments/scale".to_string(),
+                        "statefulsets".to_string(),
+                        "statefulsets/scale".to_string(),
+                        "replicasets".to_string(),
+                    ]),
+                    verbs: rw_verbs.clone(),
+                    ..Default::default()
+                },
+                PolicyRule {
+                    api_groups: Some(vec!["batch".to_string()]),
+                    resources: Some(vec!["jobs".to_string(), "cronjobs".to_string()]),
+                    verbs: rw_verbs.clone(),
+                    ..Default::default()
+                },
+                PolicyRule {
+                    api_groups: Some(vec!["networking.k8s.io".to_string()]),
+                    resources: Some(vec!["ingresses".to_string(), "networkpolicies".to_string()]),
+                    verbs: rw_verbs,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        cluster_role_api
+            .patch("groupcloud-member", &ss, &Patch::Apply(&member_cr))
+            .await?;
+
+        // 4. Namespace-scoped RoleBinding granting `groupcloud-member` inside `gc-<member>`.
         let rb = RoleBinding {
             metadata: kube::api::ObjectMeta {
                 name: Some("groupcloud-member".to_string()),
@@ -327,7 +433,7 @@ impl StateStore for KubeStateStore {
             role_ref: RoleRef {
                 api_group: "rbac.authorization.k8s.io".to_string(),
                 kind: "ClusterRole".to_string(),
-                name: "edit".to_string(),
+                name: "groupcloud-member".to_string(),
             },
             subjects: Some(vec![Subject {
                 api_group: Some("rbac.authorization.k8s.io".to_string()),

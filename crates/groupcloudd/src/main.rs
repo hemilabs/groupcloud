@@ -166,7 +166,14 @@ async fn main() -> Result<()> {
         }
         Command::SshBridge { socket, member } => {
             let orig = std::env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
-            run_ssh_bridge(&socket, &member, &orig).await
+            let res = run_ssh_bridge(&socket, &member, &orig).await;
+            match res {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("ssh-bridge error: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         Command::PrintCrds => {
             for crd in [

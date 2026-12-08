@@ -83,22 +83,24 @@ impl CliConfig {
             .default_namespace
             .as_deref()
             .map_or_default(|ns| format!("\n      namespace: {ns}"));
-        format!(
-            "apiVersion: v1\n\
-kind: Config\n\
-clusters:\n\
-  - name: {cluster}\n\
-    cluster:\n\
-      server: http://{addr}\n\
-contexts:\n\
-  - name: {cluster}\n\
-    context:\n\
-      cluster: {cluster}\n\
-      user: groupcloud-tunnel{ns_line}\n\
-current-context: {cluster}\n\
-users:\n\
-  - name: groupcloud-tunnel\n\
-    user: {{}}\n"
-        )
+        [
+            "apiVersion: v1".to_string(),
+            "kind: Config".to_string(),
+            "clusters:".to_string(),
+            format!("  - name: {cluster}"),
+            "    cluster:".to_string(),
+            format!("      server: http://{addr}"),
+            "contexts:".to_string(),
+            format!("  - name: {cluster}"),
+            "    context:".to_string(),
+            format!("      cluster: {cluster}"),
+            format!("      user: groupcloud-tunnel{ns_line}"),
+            format!("current-context: {cluster}"),
+            "users:".to_string(),
+            "  - name: groupcloud-tunnel".to_string(),
+            "    user: {}".to_string(),
+            String::new(),
+        ]
+        .join("\n")
     }
 }

@@ -28,6 +28,14 @@ fn config_roundtrip_and_kubeconfig_rendering() {
     assert!(kc.contains("server: http://127.0.0.1:16443"));
     assert!(kc.contains("namespace: gc-alice"));
     assert!(kc.contains("current-context: prod"));
+    let parsed: serde_yaml::Value =
+        serde_yaml::from_str(&kc).expect("rendered kubeconfig must be valid YAML");
+    assert_eq!(parsed["current-context"], "prod");
+    assert_eq!(
+        parsed["clusters"][0]["cluster"]["server"],
+        "http://127.0.0.1:16443"
+    );
+    assert_eq!(parsed["contexts"][0]["context"]["namespace"], "gc-alice");
 }
 
 #[tokio::test]

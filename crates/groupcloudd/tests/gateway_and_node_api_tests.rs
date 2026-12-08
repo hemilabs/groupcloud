@@ -355,7 +355,7 @@ async fn unix_gateway_yamux_k8s_impersonation_strips_spoofed_headers_and_revokes
     assert_eq!(echoed["impersonate_user"], "bob");
     assert_eq!(
         echoed["impersonate_groups"],
-        serde_json::json!(["groupcloud:members"])
+        serde_json::json!(["system:authenticated", "groupcloud:members"])
     );
     assert_eq!(echoed["has_spoofed_extra"], false);
 

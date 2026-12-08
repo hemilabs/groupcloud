@@ -19,4 +19,5 @@ tokio-util.workspace = true
 yamux.workspace = true
 
 [dev-dependencies]
+serde_yaml.workspace = true
 tempfile = "3.15"
