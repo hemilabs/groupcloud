@@ -142,19 +142,42 @@ reinstall it.
 
 Keep routine single-admin upkeep automated across every layer:
 
-- **Cluster health checks (`groupcloud doctor`):** Run `groupcloud doctor` to
-  verify control-plane services, node readiness, tailnet policy, leases, and
-  agent health in one pass.
-- **Node and agent upgrades (`groupcloud upgrade`):** Roll out `k3s` and
-  SHA-256-verified `groupcloud-agent` upgrades across workers via
-  `groupcloud upgrade` without SSH logins. Upgrade control-plane hosts
-  sequentially with `ansible/playbooks/upgrade-control-plane.yml`.
-- **OS security patches and rolling reboots (`unattended-upgrades` + `kured`):**
-  All hosts install Debian/Ubuntu security updates automatically via
-  `unattended-upgrades`. Run [`kured`](https://kured.dev/) to cordon, drain,
-  and reboot nodes sequentially whenever `/var/run/reboot-required` appears.
-- **etcd snapshots:** Configure scheduled `k3s` embedded etcd snapshots with
-  local retention and off-node S3 copies for clean recovery from quorum loss.
+- **Cluster health checks and alerts (`groupcloud doctor`):** Run
+  `groupcloud doctor` to check node readiness, stale heartbeats, pending
+  reboots (`/var/run/reboot-required`), agent and `k3s` version drift,
+  vanished nodes, and leases expiring within 24 hours. Pass `--exit-code` in
+  cron or monitoring jobs to exit with status `2` when degraded. Set
+  `control_plane_alert_webhook_url` (`GROUPCLOUD_ALERT_WEBHOOK_URL`) to post
+  deduplicated JSON alerts whenever cluster health degrades:
+  ```bash
+  groupcloud doctor --exit-code
+  ```
+- **Fleet upgrades (`groupcloud upgrade` + `ansible/versions.yml`):** Pin
+  cluster versions in `ansible/versions.yml`, roll out control-plane updates
+  sequentially with `ansible/playbooks/upgrade-control-plane.yml`, and trigger
+  worker `groupcloud-agent` and `k3s` rollouts without SSH logins:
+  ```bash
+  groupcloud upgrade --agent-version 0.2.0 --k3s-version v1.31.5+k3s1
+  ```
+- **OS security patches and safe rolling reboots (`unattended-upgrades` +
+  `kured`):** All hosts install Debian/Ubuntu security updates automatically
+  via `unattended-upgrades`. Deploy [`kured`](https://kured.dev/) with
+  `ansible/playbooks/install-maintenance.yml` to cordon, drain, reboot, and
+  uncordon nodes one at a time during the configured UTC window whenever
+  `/var/run/reboot-required` appears:
+  ```bash
+  cd ansible
+  ansible-playbook -i inventory.yml playbooks/install-maintenance.yml
+  ```
+- **Automatic etcd snapshots and one-command restore:** `k3s` takes scheduled
+  embedded etcd snapshots (`control_plane_etcd_snapshot_cron`, default every
+  6 hours, retaining 14 snapshots, with optional S3 variables for off-node
+  copies). Restore a control-plane node from a snapshot with:
+  ```bash
+  cd ansible
+  ansible-playbook -i inventory.yml playbooks/restore-control-plane.yml \
+    --extra-vars "restore_snapshot_path=/var/lib/rancher/k3s/server/db/snapshots/<file>"
+  ```
 - **Helm upgrades and version tracking:** Upgrade shared charts with pinned
   versions and roll back immediately if needed:
   ```bash

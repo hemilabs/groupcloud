@@ -375,13 +375,26 @@ impl SystemBackend for LinuxSystemBackend {
             Some(content) => {
                 let changed = std::fs::read_to_string(dropin_path)
                     .map_or(true, |existing| existing != content);
+                let is_active = run_cmd("systemctl", &["is-active", "--quiet", "ssh.service"])
+                    .is_ok_and(|o| o.status.success());
+
+                // Fast path: nothing changed and sshd is already running — never disturb ssh.socket
+                // (on Ubuntu 24.04 `ssh.socket` has RequiredBy=ssh.service, so stopping it can tear
+                // down an active ssh.service).
+                if !changed && is_active {
+                    return Ok(());
+                }
+
                 if changed {
                     atomic_write(dropin_path, content.as_bytes(), 0o644)?;
                 }
-                // Keep ssh.socket stopped and disabled so sshd binds only ListenAddress <tailnet_ip>
-                // (never mask ssh.socket on Ubuntu 24.04, as ssh.service fails if ssh.socket is masked).
-                let _ = run_cmd("systemctl", &["stop", "ssh.socket"]);
-                let _ = run_cmd("systemctl", &["disable", "ssh.socket"]);
+
+                if !is_active && role == NodeRole::Worker {
+                    // Ensure ssh.socket is stopped/disabled before starting ssh.service on a worker
+                    // so sshd binds only ListenAddress <tailnet_ip>.
+                    let _ = run_cmd("systemctl", &["stop", "ssh.socket"]);
+                    let _ = run_cmd("systemctl", &["disable", "ssh.socket"]);
+                }
 
                 // Ensure privilege separation directory exists before `sshd -t` (required on Ubuntu 24.04).
                 std::fs::create_dir_all("/run/sshd")?;
@@ -395,13 +408,9 @@ impl SystemBackend for LinuxSystemBackend {
                         String::from_utf8_lossy(&check.stderr)
                     );
                 }
-                // Reload if already active, else start.
-                let is_active = run_cmd("systemctl", &["is-active", "--quiet", "ssh.service"])
-                    .is_ok_and(|o| o.status.success());
+
                 if is_active {
-                    if changed {
-                        let _ = run_cmd("systemctl", &["reload", "ssh.service"]);
-                    }
+                    let _ = run_cmd("systemctl", &["reload", "ssh.service"]);
                 } else {
                     let _ = run_cmd("systemctl", &["start", "ssh.service"]);
                 }
