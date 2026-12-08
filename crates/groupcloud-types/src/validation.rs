@@ -59,6 +59,8 @@ pub enum ValidationError {
     InvalidLeaseDays { days: u32, max: u32 },
     #[error("invalid SSH public key: {0}")]
     InvalidSshKey(String),
+    #[error("invalid version string '{0}': must be 1..=128 ASCII chars in [A-Za-z0-9._+-]")]
+    InvalidVersion(String),
 }
 
 /// Validates a member username (compatible with POSIX usernames and Kubernetes namespaces).
@@ -186,4 +188,19 @@ pub fn validate_ssh_public_key(raw: &str) -> Result<String, ValidationError> {
     }
 
     Ok(format!("{key_type} {key_blob}"))
+}
+
+/// Validates a target software version string (e.g. `0.2.0`, `v1.31.4+k3s1`) to prevent
+/// whitespace, control character, or shell metacharacter injection.
+pub fn validate_version_string(version: &str) -> Result<String, ValidationError> {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+    {
+        return Err(ValidationError::InvalidVersion(version.to_string()));
+    }
+    Ok(trimmed.to_string())
 }

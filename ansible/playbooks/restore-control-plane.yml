@@ -1,0 +1,120 @@
+---
+- name: Validate etcd snapshot before control-plane restore
+  hosts: control_plane[0]
+  become: true
+  vars_files:
+    - ../versions.yml
+  tasks:
+    - name: Ensure restore_snapshot_path extra-var is provided
+      ansible.builtin.assert:
+        that:
+          - restore_snapshot_path is defined
+          - restore_snapshot_path | string | trim | length > 0
+        fail_msg: >-
+          Pass --extra-vars "restore_snapshot_path=/var/lib/rancher/k3s/server/db/snapshots/<file>"
+
+    - name: Verify etcd snapshot file exists on primary control-plane node
+      ansible.builtin.stat:
+        path: "{{ restore_snapshot_path }}"
+      register: restore_snapshot_stat
+
+    - name: Fail if snapshot file is missing or not a regular file
+      ansible.builtin.assert:
+        that:
+          - restore_snapshot_stat.stat.exists
+          - restore_snapshot_stat.stat.isreg
+        fail_msg: "Snapshot file '{{ restore_snapshot_path }}' does not exist on {{ inventory_hostname }}"
+
+- name: Stop control-plane services across cluster before etcd reset
+  hosts: control_plane
+  become: true
+  vars_files:
+    - ../versions.yml
+  tasks:
+    - name: Stop groupcloudd and k3s services cleanly
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+      loop:
+        - groupcloudd
+        - k3s
+      failed_when: false
+
+- name: Restore primary control-plane node from etcd snapshot
+  hosts: control_plane[0]
+  become: true
+  vars_files:
+    - ../versions.yml
+  tasks:
+    - name: Reset embedded etcd and restore from snapshot
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - server
+          - --cluster-reset
+          - "--cluster-reset-restore-path={{ restore_snapshot_path }}"
+      changed_when: true
+
+    - name: Start restored k3s server service
+      ansible.builtin.systemd_service:
+        name: k3s
+        enabled: true
+        state: started
+
+    - name: Wait for k3s kubeconfig after restore
+      ansible.builtin.wait_for:
+        path: /etc/rancher/k3s/k3s.yaml
+        timeout: 120
+
+    - name: Wait for restored Kubernetes API server readiness
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - get
+          - nodes
+      register: restore_nodes_check
+      retries: 30
+      delay: 2
+      until: restore_nodes_check.rc == 0
+      changed_when: false
+
+    - name: Restart groupcloudd and groupcloud-agent on primary control-plane node
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - groupcloudd
+        - groupcloud-agent
+
+- name: Rejoin secondary control-plane nodes to restored etcd cluster
+  hosts: control_plane[1:]
+  become: true
+  serial: 1
+  vars_files:
+    - ../versions.yml
+  tasks:
+    - name: Check for stale etcd data directory on secondary control-plane node
+      ansible.builtin.stat:
+        path: /var/lib/rancher/k3s/server/db
+      register: restore_secondary_db_stat
+
+    - name: Move stale etcd data directory aside before rejoining
+      ansible.builtin.command:
+        argv:
+          - mv
+          - /var/lib/rancher/k3s/server/db
+          - "/var/lib/rancher/k3s/server/db.pre-restore-{{ ansible_facts['date_time']['epoch'] }}"
+      when: restore_secondary_db_stat.stat.exists
+      changed_when: true
+
+    - name: Start k3s, groupcloudd, and groupcloud-agent on secondary control-plane node
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - k3s
+        - groupcloudd
+        - groupcloud-agent

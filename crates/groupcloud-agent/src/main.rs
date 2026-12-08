@@ -9,8 +9,8 @@ use groupcloud_types::{AgentSyncRequest, AgentSyncResponse};
 use tracing::{info, warn};
 
 use groupcloud_agent::config::AgentConfig;
-use groupcloud_agent::os::LinuxSystemBackend;
-use groupcloud_agent::reconciler::LeaseReconciler;
+use groupcloud_agent::os::{LinuxSystemBackend, SystemBackend};
+use groupcloud_agent::reconciler::{normalize_k3s_version, LeaseReconciler};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,7 +37,11 @@ fn detect_k3s_version() -> Option<String> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().next().map(|l| l.trim().to_string())
+    stdout
+        .lines()
+        .next()
+        .map(|l| normalize_k3s_version(l).to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[tokio::main]
@@ -57,7 +61,7 @@ async fn main() -> Result<()> {
         cfg.tailnet_ip.clone(),
         cfg.lease_cache_path(),
         env!("CARGO_PKG_VERSION").to_string(),
-        backend,
+        backend.clone(),
     )?;
 
     // Always enforce offline expiry immediately on startup (e.g. after reboot while offline).
@@ -94,12 +98,15 @@ async fn main() -> Result<()> {
                 }
             }
             _ = poll_tick.tick() => {
+                let current_k3s = detect_k3s_version();
+                reconciler.set_current_k3s_version(current_k3s.clone());
                 let req = AgentSyncRequest {
                     node_name: cfg.node_name.clone(),
                     agent_version: env!("CARGO_PKG_VERSION").to_string(),
-                    k3s_version: detect_k3s_version(),
+                    k3s_version: current_k3s,
                     active_leases: reconciler.active_lease_names(),
                     cleaned_leases: reconciler.cleaned_lease_names(),
+                    reboot_required: reconciler.reboot_required(),
                 };
                 match http
                     .post(&sync_url)
@@ -112,23 +119,45 @@ async fn main() -> Result<()> {
                         match resp.json::<AgentSyncResponse>().await {
                             Ok(sync_resp) => {
                                 match reconciler.reconcile_from_server(&sync_resp, Utc::now()) {
-                                    Ok(Some(upgrade)) => {
-                                        info!(version = %upgrade.target_version, "downloading verified agent upgrade");
-                                        if let Ok(bin_resp) = http.get(&upgrade.binary_url).send().await {
-                                            if bin_resp.status().is_success() {
-                                                if let Ok(bytes) = bin_resp.bytes().await {
-                                                    match reconciler.apply_upgrade(&bytes, &upgrade.sha256) {
-                                                        Ok(()) => {
-                                                            info!("upgrade applied; exiting for systemd restart");
-                                                            return Ok(());
+                                    Ok(directives) => {
+                                        if let Some(k3s_up) = directives.k3s_upgrade {
+                                            info!(version = %k3s_up.target_version, "applying pinned k3s upgrade");
+                                            let b = backend.clone();
+                                            let ver = k3s_up.target_version.clone();
+                                            let install_url = cfg.k3s_install_url.clone();
+                                            match tokio::task::spawn_blocking(move || {
+                                                b.apply_k3s_upgrade(&ver, &install_url)
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(())) => {
+                                                    info!(version = %k3s_up.target_version, "k3s upgrade completed");
+                                                }
+                                                Ok(Err(e)) => {
+                                                    warn!(error = %e, version = %k3s_up.target_version, "k3s upgrade failed");
+                                                }
+                                                Err(e) => {
+                                                    warn!(error = %e, "k3s upgrade task panicked");
+                                                }
+                                            }
+                                        }
+                                        if let Some(upgrade) = directives.agent_upgrade {
+                                            info!(version = %upgrade.target_version, "downloading verified agent upgrade");
+                                            if let Ok(bin_resp) = http.get(&upgrade.binary_url).send().await {
+                                                if bin_resp.status().is_success() {
+                                                    if let Ok(bytes) = bin_resp.bytes().await {
+                                                        match reconciler.apply_upgrade(&bytes, &upgrade.sha256) {
+                                                            Ok(()) => {
+                                                                info!("upgrade applied; exiting for systemd restart");
+                                                                return Ok(());
+                                                            }
+                                                            Err(e) => warn!(error = %e, "agent upgrade verification failed"),
                                                         }
-                                                        Err(e) => warn!(error = %e, "agent upgrade verification failed"),
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                    Ok(None) => {}
                                     Err(e) => warn!(error = %e, "failed reconciling server lease state"),
                                 }
                             }

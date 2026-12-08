@@ -1,0 +1,8 @@
+---
+- name: Deploy unattended cluster maintenance components (kured)
+  hosts: control_plane[0]
+  become: true
+  vars_files:
+    - ../versions.yml
+  roles:
+    - role: maintenance

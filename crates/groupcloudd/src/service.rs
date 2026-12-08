@@ -7,8 +7,9 @@ use groupcloud_tailnet::{PolicyInput, TailnetPolicy, TailnetProvider};
 use groupcloud_types::{
     constant_time_eq_hex, generate_secret_token, sha256_bytes_hex, sha256_hex, validate_lease_days,
     validate_member_name, validate_node_name, validate_site_name, validate_ssh_public_key,
-    AgentLeaseSpec, AgentSyncRequest, AgentSyncResponse, ClusterStatus, EnrollRequest,
-    EnrollResponse, GatewayError, GatewayRequest, GatewayResponse, JoinToken, JoinTokenSpec,
+    validate_version_string, AgentLeaseSpec, AgentSyncRequest, AgentSyncResponse,
+    ClusterHealthReport, ClusterStatus, EnrollRequest, EnrollResponse, GatewayError,
+    GatewayRequest, GatewayResponse, HealthFinding, HealthSeverity, JoinToken, JoinTokenSpec,
     JoinTokenStatus, Lease, LeasePhase, LeaseSpec, LeaseStatus, LeaseSummary, LeaseTarget,
     ManagedNode, ManagedNodeSpec, ManagedNodeStatus, Member, MemberSpec, MemberStatus,
     MemberSummary, NodeJoinSnippet, NodePhase, NodeRole, NodeSummary, ResourceQuotaSpec,
@@ -37,6 +38,7 @@ pub struct ServiceConfig {
     pub vanish_grace_period: Duration,
     pub unmanaged_tailnet: bool,
     pub tailnet_tag_owners: Vec<String>,
+    pub alert_webhook_url: Option<String>,
 }
 
 impl Default for ServiceConfig {
@@ -54,6 +56,7 @@ impl Default for ServiceConfig {
             vanish_grace_period: Duration::hours(24),
             unmanaged_tailnet: false,
             tailnet_tag_owners: vec![],
+            alert_webhook_url: None,
         }
     }
 }
@@ -130,6 +133,10 @@ pub struct GroupcloudService {
     sessions: SessionRegistry,
     /// Serializes single-use join token redemption to eliminate TOCTOU races.
     enroll_lock: Arc<Mutex<()>>,
+    /// HTTP client used for optional degraded-cluster alert webhook dispatch.
+    alert_http: reqwest::Client,
+    /// Tracks the last alerted degraded finding fingerprint so webhooks fire only on transitions/changes.
+    last_alert_fingerprint: Arc<Mutex<Option<String>>>,
 }
 
 impl GroupcloudService {
@@ -138,12 +145,18 @@ impl GroupcloudService {
         tailnet: Arc<dyn TailnetProvider>,
         config: ServiceConfig,
     ) -> Self {
+        let alert_http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
         Self {
             store,
             tailnet,
             config: Arc::new(config),
             sessions: SessionRegistry::new(),
             enroll_lock: Arc::new(Mutex::new(())),
+            alert_http,
+            last_alert_fingerprint: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -194,6 +207,7 @@ impl GroupcloudService {
                 site: site.to_string(),
                 region,
                 role: NodeRole::ControlPlane,
+                arch: Some(std::env::consts::ARCH.to_string()),
                 tailnet_ip: tailnet_ip.to_string(),
                 tailnet_device_id: None,
                 agent_token_hash: sha256_hex(agent_token),
@@ -210,6 +224,7 @@ impl GroupcloudService {
             last_heartbeat: Some(Utc::now()),
             agent_version: Some(self.config.daemon_version.clone()),
             k3s_version: None,
+            reboot_required: false,
             phase: NodePhase::Active,
         });
         let updated = self.store.update_node_status(&active).await?;
@@ -276,6 +291,10 @@ impl GroupcloudService {
 
         match req {
             GatewayRequest::Status => self.rpc_status(&caller).await,
+            GatewayRequest::Doctor => {
+                let report = self.doctor(Utc::now()).await?;
+                Ok(GatewayResponse::Doctor(report))
+            }
             GatewayRequest::MemberAdd {
                 username,
                 ssh_public_keys,
@@ -354,6 +373,19 @@ impl GroupcloudService {
                 }
                 let leases = self.list_leases(&caller, all).await?;
                 Ok(GatewayResponse::Leases(leases))
+            }
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version,
+                target_k3s_version,
+                nodes,
+            } => {
+                require_admin(&caller)?;
+                let scheduled = self
+                    .schedule_cluster_upgrade(target_agent_version, target_k3s_version, &nodes)
+                    .await?;
+                Ok(GatewayResponse::Ok {
+                    message: format!("scheduled upgrade on {scheduled} node(s)"),
+                })
             }
         }
     }
@@ -655,6 +687,7 @@ impl GroupcloudService {
                 site: token.spec.site.clone(),
                 region: token.spec.region.clone(),
                 role: NodeRole::Worker,
+                arch: Some(arch.to_string()),
                 tailnet_ip: req.tailnet_ip,
                 tailnet_device_id: req.tailnet_device_id,
                 agent_token_hash,
@@ -670,6 +703,7 @@ impl GroupcloudService {
             last_heartbeat: Some(now),
             agent_version: None,
             k3s_version: None,
+            reboot_required: false,
             phase: NodePhase::Pending,
         });
         let node = self.store.update_node_status(&node).await?;
@@ -738,6 +772,7 @@ impl GroupcloudService {
             last_heartbeat: Some(now),
             agent_version: Some(req.agent_version),
             k3s_version: req.k3s_version,
+            reboot_required: req.reboot_required,
             phase: next_phase,
         });
         let node = self.store.update_node_status(&node).await?;
@@ -812,9 +847,10 @@ impl GroupcloudService {
         }
 
         let (target_agent_url, target_agent_sha256) = if node.spec.target_agent_version.is_some() {
-            if let Ok((_, sha)) = self.read_agent_binary_info("x86_64") {
+            let arch = node.spec.arch.as_deref().unwrap_or("x86_64");
+            if let Ok((_, sha)) = self.read_agent_binary_info(arch) {
                 let base = self.config.enroll_base_url.trim_end_matches('/');
-                (Some(format!("{base}/agent/binary/x86_64")), Some(sha))
+                (Some(format!("{base}/agent/binary/{arch}")), Some(sha))
             } else {
                 (None, None)
             }
@@ -1067,6 +1103,93 @@ impl GroupcloudService {
         Ok(out)
     }
 
+    async fn schedule_cluster_upgrade(
+        &self,
+        target_agent_version: Option<String>,
+        target_k3s_version: Option<String>,
+        requested_nodes: &[String],
+    ) -> Result<usize, ServiceError> {
+        let agent_ver = match target_agent_version {
+            Some(ref v) => Some(
+                validate_version_string(v).map_err(|e| ServiceError::BadRequest(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let k3s_ver = match target_k3s_version {
+            Some(ref v) => Some(
+                validate_version_string(v).map_err(|e| ServiceError::BadRequest(e.to_string()))?,
+            ),
+            None => None,
+        };
+        if agent_ver.is_none() && k3s_ver.is_none() {
+            return Err(ServiceError::BadRequest(
+                "at least one of target_agent_version or target_k3s_version must be provided"
+                    .to_string(),
+            ));
+        }
+
+        let all_nodes = self.store.list_nodes().await?;
+        let mut by_name: HashMap<String, ManagedNode> = all_nodes
+            .into_iter()
+            .map(|n| (n.spec.node_name.clone(), n))
+            .collect();
+
+        let is_eligible = |n: &ManagedNode| {
+            !n.spec.retired
+                && !matches!(
+                    n.status.as_ref().map(|s| s.phase),
+                    Some(NodePhase::Retired | NodePhase::Vanished)
+                )
+        };
+
+        let mut target_names: Vec<String> = if requested_nodes.is_empty() {
+            by_name
+                .values()
+                .filter(|n| is_eligible(n))
+                .map(|n| n.spec.node_name.clone())
+                .collect()
+        } else {
+            let mut seen = HashSet::new();
+            let mut selected = Vec::new();
+            for name in requested_nodes {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let node = by_name
+                    .get(name)
+                    .ok_or_else(|| ServiceError::NotFound(format!("node '{name}' not found")))?;
+                if !is_eligible(node) {
+                    return Err(ServiceError::BadRequest(format!(
+                        "node '{name}' is retired or vanished and cannot be upgraded"
+                    )));
+                }
+                selected.push(name.clone());
+            }
+            selected
+        };
+        target_names.sort();
+
+        for name in &target_names {
+            if let Some(mut node) = by_name.remove(name) {
+                if let Some(ref v) = agent_ver {
+                    node.spec.target_agent_version = Some(v.clone());
+                }
+                if let Some(ref v) = k3s_ver {
+                    node.spec.target_k3s_version = Some(v.clone());
+                }
+                self.store.upsert_node(&node).await?;
+            }
+        }
+
+        info!(
+            nodes = target_names.len(),
+            target_agent = ?agent_ver,
+            target_k3s = ?k3s_ver,
+            "scheduled fleet upgrade"
+        );
+        Ok(target_names.len())
+    }
+
     /// Runs one full reconciliation pass across members, join tokens, nodes, leases, and tailnet ACLs.
     pub async fn reconcile_once(&self, now: DateTime<Utc>) -> Result<(), ServiceError> {
         // 1. Reconcile members (namespace, Pod Security baseline, RBAC, ResourceQuota).
@@ -1144,6 +1267,213 @@ impl GroupcloudService {
 
         // 5. Reconcile tailnet ACL policy.
         self.reconcile_tailnet_policy().await?;
+
+        // 6. Dispatch deduplicated degraded-health webhook alert if configured.
+        if self.config.alert_webhook_url.is_some() {
+            if let Err(e) = self.maybe_dispatch_alert_webhook(now).await {
+                warn!(error = %e, "failed evaluating degraded alert webhook");
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates cluster health across nodes, heartbeats, reboot flags, version drift,
+    /// vanished nodes, and soon-expiring leases.
+    pub async fn doctor(&self, now: DateTime<Utc>) -> Result<ClusterHealthReport, ServiceError> {
+        let mut nodes = self.store.list_nodes().await?;
+        nodes.sort_by(|a, b| a.spec.node_name.cmp(&b.spec.node_name));
+        let mut leases = self.store.list_leases().await?;
+        leases.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+
+        let mut findings = Vec::new();
+        let stale_threshold = Duration::minutes(5);
+        let lease_expiry_warn = Duration::hours(24);
+
+        for node in &nodes {
+            let name = &node.spec.node_name;
+            let component = format!("node/{name}");
+            let st = node.status.as_ref();
+            let phase = st.map_or_default(|s| s.phase);
+
+            if phase == NodePhase::Vanished {
+                findings.push(HealthFinding {
+                    severity: HealthSeverity::Critical,
+                    component,
+                    message: "node has vanished after exceeding grace period".to_string(),
+                });
+                continue;
+            }
+            if node.spec.retired || phase == NodePhase::Retired {
+                continue;
+            }
+
+            let ready = st.is_some_and(|s| s.ready);
+            if !ready {
+                findings.push(HealthFinding {
+                    severity: HealthSeverity::Critical,
+                    component: component.clone(),
+                    message: format!("node is not ready (phase={phase:?})"),
+                });
+            }
+
+            match st.and_then(|s| s.last_heartbeat) {
+                Some(hb) if now - hb > stale_threshold => {
+                    findings.push(HealthFinding {
+                        severity: HealthSeverity::Critical,
+                        component: component.clone(),
+                        message: "agent heartbeat is stale (> 5m)".to_string(),
+                    });
+                }
+                None => {
+                    findings.push(HealthFinding {
+                        severity: HealthSeverity::Critical,
+                        component: component.clone(),
+                        message: "node has never reported an agent heartbeat".to_string(),
+                    });
+                }
+                Some(_) => {}
+            }
+
+            if st.is_some_and(|s| s.reboot_required) {
+                findings.push(HealthFinding {
+                    severity: HealthSeverity::Warning,
+                    component: component.clone(),
+                    message: "kernel/security reboot required (/var/run/reboot-required present)"
+                        .to_string(),
+                });
+            }
+
+            if let Some(ref target_agent) = node.spec.target_agent_version {
+                let current = st.and_then(|s| s.agent_version.as_deref());
+                if current != Some(target_agent.as_str()) {
+                    findings.push(HealthFinding {
+                        severity: HealthSeverity::Warning,
+                        component: component.clone(),
+                        message: format!(
+                            "agent version drift: current={}, target={target_agent}",
+                            current.unwrap_or("unknown")
+                        ),
+                    });
+                }
+            }
+
+            if let Some(ref target_k3s) = node.spec.target_k3s_version {
+                let current = st.and_then(|s| s.k3s_version.as_deref());
+                if current.map(normalize_k3s_version) != Some(normalize_k3s_version(target_k3s)) {
+                    findings.push(HealthFinding {
+                        severity: HealthSeverity::Warning,
+                        component,
+                        message: format!(
+                            "k3s version drift: current={}, target={target_k3s}",
+                            current.unwrap_or("unknown")
+                        ),
+                    });
+                }
+            }
+        }
+
+        for lease in &leases {
+            let phase = lease.status.as_ref().map_or_default(|s| s.phase);
+            let is_active = !lease.spec.released
+                && lease.spec.expires_at > now
+                && !matches!(phase, LeasePhase::Expired | LeasePhase::Released);
+            if is_active && lease.spec.expires_at - now <= lease_expiry_warn {
+                let lease_name = lease.metadata.name.as_deref().unwrap_or("unknown");
+                findings.push(HealthFinding {
+                    severity: HealthSeverity::Info,
+                    component: format!("lease/{lease_name}"),
+                    message: format!(
+                        "active lease for '{}' on '{}' expires within 24h",
+                        lease.spec.member, lease.spec.node_name
+                    ),
+                });
+            }
+        }
+
+        let healthy = !findings.iter().any(|f| {
+            matches!(
+                f.severity,
+                HealthSeverity::Warning | HealthSeverity::Critical
+            )
+        });
+
+        Ok(ClusterHealthReport {
+            healthy,
+            checked_at: now,
+            findings,
+        })
+    }
+
+    async fn maybe_dispatch_alert_webhook(&self, now: DateTime<Utc>) -> Result<(), ServiceError> {
+        let Some(ref webhook_url) = self.config.alert_webhook_url else {
+            return Ok(());
+        };
+        let report = self.doctor(now).await?;
+        let degraded_findings: Vec<&HealthFinding> = report
+            .findings
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.severity,
+                    HealthSeverity::Warning | HealthSeverity::Critical
+                )
+            })
+            .collect();
+
+        if report.healthy || degraded_findings.is_empty() {
+            let mut guard = self.last_alert_fingerprint.lock().await;
+            *guard = None;
+            return Ok(());
+        }
+
+        let fingerprint = serde_json::to_string(&degraded_findings)
+            .map_err(|e| ServiceError::Internal(format!("serializing alert fingerprint: {e}")))?;
+
+        {
+            let guard = self.last_alert_fingerprint.lock().await;
+            if guard.as_deref() == Some(fingerprint.as_str()) {
+                return Ok(());
+            }
+        }
+
+        let payload = serde_json::json!({
+            "cluster": self.config.cluster_name,
+            "status": "degraded",
+            "checked_at": report.checked_at,
+            "findings": degraded_findings,
+        });
+
+        match self
+            .alert_http
+            .post(webhook_url)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let mut guard = self.last_alert_fingerprint.lock().await;
+                *guard = Some(fingerprint);
+                info!(
+                    webhook = %webhook_url,
+                    findings = degraded_findings.len(),
+                    "dispatched degraded cluster alert webhook"
+                );
+            }
+            Ok(resp) => {
+                warn!(
+                    webhook = %webhook_url,
+                    status = %resp.status(),
+                    "alert webhook returned non-success status"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    webhook = %webhook_url,
+                    error = %e,
+                    "failed sending degraded cluster alert webhook"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1219,6 +1549,15 @@ fn member_summary(m: &Member) -> MemberSummary {
     }
 }
 
+fn normalize_k3s_version(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("k3s version ") {
+        rest.split_whitespace().next().unwrap_or(trimmed)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    }
+}
+
 fn node_summary(n: &ManagedNode) -> NodeSummary {
     let st = n.status.as_ref();
     NodeSummary {
@@ -1232,6 +1571,7 @@ fn node_summary(n: &ManagedNode) -> NodeSummary {
         ready: st.is_some_and(|s| s.ready),
         agent_version: st.and_then(|s| s.agent_version.clone()),
         last_heartbeat: st.and_then(|s| s.last_heartbeat),
+        reboot_required: st.is_some_and(|s| s.reboot_required),
     }
 }
 

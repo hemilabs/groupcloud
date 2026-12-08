@@ -13,12 +13,12 @@ pub use crd::{
 };
 pub use crypto::{constant_time_eq_hex, generate_secret_token, sha256_bytes_hex, sha256_hex};
 pub use protocol::{
-    AgentLeaseSpec, AgentSyncRequest, AgentSyncResponse, ClusterStatus, EnrollRequest,
-    EnrollResponse, GatewayError, GatewayRequest, GatewayResponse, LeaseSummary, LeaseTarget,
-    MemberSummary, NodeJoinSnippet, NodeSummary,
+    AgentLeaseSpec, AgentSyncRequest, AgentSyncResponse, ClusterHealthReport, ClusterStatus,
+    EnrollRequest, EnrollResponse, GatewayError, GatewayRequest, GatewayResponse, HealthFinding,
+    HealthSeverity, LeaseSummary, LeaseTarget, MemberSummary, NodeJoinSnippet, NodeSummary,
 };
 pub use validation::{
     validate_lease_days, validate_member_name, validate_node_name, validate_site_name,
-    validate_ssh_public_key, validate_uid, ValidationError, DEFAULT_LEASE_DAYS, MAX_LEASE_DAYS,
-    MAX_UID, MIN_UID,
+    validate_ssh_public_key, validate_uid, validate_version_string, ValidationError,
+    DEFAULT_LEASE_DAYS, MAX_LEASE_DAYS, MAX_UID, MIN_UID,
 };

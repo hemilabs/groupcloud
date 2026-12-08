@@ -1,0 +1,17 @@
+# Managed by Ansible (groupcloud control_plane role). Match blocks only.
+
+# Standing recovery admin SSH (works even when k3s/etcd/groupcloudd are down).
+Match User gc-admin
+    AuthorizedKeysFile /etc/ssh/groupcloud_admin_keys
+    AllowTcpForwarding yes
+    PermitTTY yes
+
+# Restricted groupcloud CLI and kubectl/Helm tunnel gateway.
+Match User groupcloud
+    AuthorizedKeysCommand /usr/local/bin/groupcloudd auth-keys --socket {{ control_plane_gateway_socket }} %u
+    AuthorizedKeysCommandUser groupcloud
+    AuthorizedKeysFile none
+    AllowTcpForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitUserRC no

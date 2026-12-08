@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use groupcloud_types::{GatewayRequest, GatewayResponse, LeaseTarget, DEFAULT_LEASE_DAYS};
+use groupcloud_types::{
+    GatewayRequest, GatewayResponse, HealthSeverity, LeaseTarget, DEFAULT_LEASE_DAYS,
+};
 
 use groupcloud::config::CliConfig;
 use groupcloud::proxy::run_ssh_k8s_proxy;
@@ -57,6 +59,12 @@ enum Command {
     },
     /// Show cluster status and your identity/role.
     Status,
+    /// Run a cluster health digest across nodes, versions, reboots, and leases.
+    Doctor {
+        /// Exit with code 2 when the cluster is degraded (useful for scripts/cron).
+        #[arg(long, default_value_t = false)]
+        exit_code: bool,
+    },
     /// Print or write a kubeconfig pointing kubectl/Helm at `groupcloud proxy`.
     Kubeconfig {
         #[arg(long)]
@@ -83,6 +91,18 @@ enum Command {
     Lease {
         #[command(subcommand)]
         action: LeaseCmd,
+    },
+    /// Roll out target agent and/or k3s versions across active cluster nodes (admin).
+    Upgrade {
+        /// Target groupcloud-agent version to roll out.
+        #[arg(long)]
+        agent_version: Option<String>,
+        /// Target k3s version to roll out (e.g., `v1.32.1+k3s1`).
+        #[arg(long)]
+        k3s_version: Option<String>,
+        /// Limit rollout to specific node name(s); repeatable. Defaults to all active nodes.
+        #[arg(long = "node")]
+        nodes: Vec<String>,
     },
 }
 
@@ -321,8 +341,10 @@ async fn main() -> Result<()> {
     }
 
     let cfg = load_effective_config(&cli)?;
+    let doctor_exit_code = matches!(cli.command, Command::Doctor { exit_code: true });
     let (req, raw_script) = match &cli.command {
         Command::Status => (GatewayRequest::Status, false),
+        Command::Doctor { .. } => (GatewayRequest::Doctor, false),
         Command::Member { action } => match action {
             MemberCmd::Add {
                 username,
@@ -409,18 +431,56 @@ async fn main() -> Result<()> {
             ),
             LeaseCmd::List { all } => (GatewayRequest::LeaseList { all: *all }, false),
         },
+        Command::Upgrade {
+            agent_version,
+            k3s_version,
+            nodes,
+        } => {
+            if agent_version.is_none() && k3s_version.is_none() {
+                bail!("specify at least one of --agent-version or --k3s-version");
+            }
+            (
+                GatewayRequest::ClusterUpgrade {
+                    target_agent_version: agent_version.clone(),
+                    target_k3s_version: k3s_version.clone(),
+                    nodes: nodes.clone(),
+                },
+                false,
+            )
+        }
         Command::Init { .. } | Command::Kubeconfig { .. } | Command::Proxy { .. } => {
             unreachable!()
         }
     };
 
     let resp = handle_error_response(send_gateway_rpc(&cfg, &req).await?)?;
+    let doctor_unhealthy = matches!(&resp, GatewayResponse::Doctor(report) if !report.healthy);
     if cli.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        let json = match &resp {
+            GatewayResponse::Status(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Doctor(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Member(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Members(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::JoinSnippet(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Nodes(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Node(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Lease(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Leases(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Ok { .. } | GatewayResponse::Error(_) => {
+                serde_json::to_string_pretty(&resp)?
+            }
+        };
+        println!("{json}");
+        if doctor_exit_code && doctor_unhealthy {
+            std::process::exit(2);
+        }
         return Ok(());
     }
 
     print_human_response(&resp, raw_script);
+    if doctor_exit_code && doctor_unhealthy {
+        std::process::exit(2);
+    }
     Ok(())
 }
 
@@ -437,6 +497,30 @@ fn print_human_response(resp: &GatewayResponse, raw_script: bool) {
             println!("Members:       {}", s.member_count);
             println!("Nodes:         {}", s.node_count);
             println!("Active leases: {}", s.active_lease_count);
+        }
+        GatewayResponse::Doctor(report) => {
+            println!(
+                "Cluster health: {}",
+                if report.healthy {
+                    "HEALTHY"
+                } else {
+                    "DEGRADED"
+                }
+            );
+            println!("Checked at:     {}", report.checked_at.to_rfc3339());
+            if report.findings.is_empty() {
+                println!("No issues found.");
+            } else {
+                println!("Findings ({}):", report.findings.len());
+                for f in &report.findings {
+                    let sev = match f.severity {
+                        HealthSeverity::Info => "INFO",
+                        HealthSeverity::Warning => "WARNING",
+                        HealthSeverity::Critical => "CRITICAL",
+                    };
+                    println!("  [{sev:<8}] {}: {}", f.component, f.message);
+                }
+            }
         }
         GatewayResponse::Member(m) => {
             println!(
@@ -475,18 +559,19 @@ fn print_human_response(resp: &GatewayResponse, raw_script: bool) {
         }
         GatewayResponse::Nodes(list) => {
             println!(
-                "{:<22} {:<12} {:<16} {:<14} {:<16} PHASE",
-                "NODE", "OWNER", "SITE", "ROLE", "TAILNET_IP"
+                "{:<22} {:<12} {:<16} {:<14} {:<16} {:<10} REBOOT",
+                "NODE", "OWNER", "SITE", "ROLE", "TAILNET_IP", "PHASE"
             );
             for n in list {
                 println!(
-                    "{:<22} {:<12} {:<16} {:<14} {:<16} {:?}",
+                    "{:<22} {:<12} {:<16} {:<14} {:<16} {:<10} {}",
                     n.node_name,
                     n.owner,
                     n.site,
                     n.role.as_label_value(),
                     n.tailnet_ip,
-                    n.phase
+                    format!("{:?}", n.phase),
+                    if n.reboot_required { "required" } else { "no" }
                 );
             }
         }

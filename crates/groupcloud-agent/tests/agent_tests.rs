@@ -55,10 +55,9 @@ fn worker_lease_lifecycle_and_offline_expiry_across_restart() {
         target_agent_sha256: None,
         target_k3s_version: None,
     };
-    assert!(rec
-        .reconcile_from_server(&resp, now)
-        .expect("reconcile")
-        .is_none());
+    let directives = rec.reconcile_from_server(&resp, now).expect("reconcile");
+    assert!(directives.agent_upgrade.is_none());
+    assert!(directives.k3s_upgrade.is_none());
 
     let snap = backend.snapshot();
     assert!(snap.sshd_running);
@@ -176,10 +175,11 @@ fn agent_upgrade_verifies_sha256() {
         target_agent_sha256: Some(sha.clone()),
         target_k3s_version: None,
     };
-    let directive = rec
+    let directives = rec
         .reconcile_from_server(&resp, Utc::now())
-        .expect("reconcile")
-        .expect("upgrade directive");
+        .expect("reconcile");
+    let directive = directives.agent_upgrade.expect("upgrade directive");
+    assert!(directives.k3s_upgrade.is_none());
     assert_eq!(directive.target_version, "0.2.0");
 
     // Corrupted binary must fail SHA-256 verification.
@@ -188,4 +188,87 @@ fn agent_upgrade_verifies_sha256() {
     rec.apply_upgrade(payload, &directive.sha256)
         .expect("verified upgrade");
     assert_eq!(backend.snapshot().upgraded_sha256, Some(sha));
+}
+
+#[test]
+fn mock_backend_and_reconciler_report_reboot_required() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockSystemBackend::new());
+    let rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "100.64.0.10".to_string(),
+        tmp.path().join("leases.json"),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    assert!(!rec.reboot_required());
+    backend.set_reboot_required(true);
+    assert!(rec.reboot_required());
+    assert!(backend.snapshot().reboot_required);
+    backend.set_reboot_required(false);
+    assert!(!rec.reboot_required());
+}
+
+#[test]
+fn k3s_upgrade_directive_and_mock_backend_application() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockSystemBackend::new());
+    let mut rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "100.64.0.10".to_string(),
+        tmp.path().join("leases.json"),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    rec.set_current_k3s_version(Some("k3s version v1.31.4+k3s1 (56c3b642)".to_string()));
+
+    // Matching target k3s version produces no k3s upgrade directive.
+    let same_resp = AgentSyncResponse {
+        server_time: Utc::now(),
+        role: NodeRole::Worker,
+        tailnet_ip: "100.64.0.10".to_string(),
+        desired_leases: vec![],
+        admin_ssh_keys: vec![],
+        target_agent_version: None,
+        target_agent_url: None,
+        target_agent_sha256: None,
+        target_k3s_version: Some("v1.31.4+k3s1".to_string()),
+    };
+    let d_same = rec
+        .reconcile_from_server(&same_resp, Utc::now())
+        .expect("reconcile same");
+    assert!(d_same.k3s_upgrade.is_none());
+
+    // Differing target k3s version emits K3sUpgradeDirective.
+    let upgrade_resp = AgentSyncResponse {
+        target_k3s_version: Some("v1.32.1+k3s1".to_string()),
+        ..same_resp
+    };
+    let d_up = rec
+        .reconcile_from_server(&upgrade_resp, Utc::now())
+        .expect("reconcile upgrade");
+    let k3s_dir = d_up.k3s_upgrade.expect("k3s upgrade directive");
+    assert_eq!(k3s_dir.target_version, "v1.32.1+k3s1");
+
+    // Invalid version or URL must be rejected.
+    assert!(rec
+        .apply_k3s_upgrade("v1.32.1; evil", "https://get.k3s.io")
+        .is_err());
+    assert!(rec
+        .apply_k3s_upgrade(&k3s_dir.target_version, "file:///etc/passwd")
+        .is_err());
+
+    // Valid k3s upgrade records target version and URL in MockSystemBackend.
+    rec.apply_k3s_upgrade(&k3s_dir.target_version, "https://get.k3s.io")
+        .expect("apply k3s upgrade");
+    let snap = backend.snapshot();
+    assert_eq!(snap.upgraded_k3s_version.as_deref(), Some("v1.32.1+k3s1"));
+    assert_eq!(
+        snap.upgraded_k3s_install_url.as_deref(),
+        Some("https://get.k3s.io")
+    );
 }

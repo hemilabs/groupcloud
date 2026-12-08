@@ -28,12 +28,37 @@ pub struct UpgradeDirective {
     pub sha256: String,
 }
 
+/// Optional k3s upgrade instruction returned by `reconcile_from_server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct K3sUpgradeDirective {
+    pub target_version: String,
+}
+
+/// Upgrade directives emitted by a reconciliation pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileDirectives {
+    pub agent_upgrade: Option<UpgradeDirective>,
+    pub k3s_upgrade: Option<K3sUpgradeDirective>,
+}
+
+/// Extracts the canonical version token from either a raw version (`v1.31.4+k3s1`) or
+/// `k3s --version` output (`k3s version v1.31.4+k3s1 (commit)`).
+pub fn normalize_k3s_version(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("k3s version ") {
+        rest.split_whitespace().next().unwrap_or(trimmed)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    }
+}
+
 /// Manages local lease state, offline expiry enforcement, sshd toggle, and CP admin key sync.
 pub struct LeaseReconciler {
     role: NodeRole,
     tailnet_ip: String,
     cache_path: PathBuf,
     current_version: String,
+    current_k3s_version: Option<String>,
     backend: Arc<dyn SystemBackend>,
     cache: LocalLeaseCache,
 }
@@ -52,9 +77,14 @@ impl LeaseReconciler {
             tailnet_ip,
             cache_path,
             current_version,
+            current_k3s_version: None,
             backend,
             cache,
         })
+    }
+
+    pub fn set_current_k3s_version(&mut self, version: Option<String>) {
+        self.current_k3s_version = version;
     }
 
     pub fn active_lease_names(&self) -> Vec<String> {
@@ -63,6 +93,10 @@ impl LeaseReconciler {
 
     pub fn cleaned_lease_names(&self) -> Vec<String> {
         self.cache.pending_cleaned.iter().cloned().collect()
+    }
+
+    pub fn reboot_required(&self) -> bool {
+        self.backend.reboot_required()
     }
 
     /// Enforces local lease expiration WITHOUT contacting the control plane.
@@ -117,7 +151,7 @@ impl LeaseReconciler {
         &mut self,
         resp: &AgentSyncResponse,
         now: DateTime<Utc>,
-    ) -> Result<Option<UpgradeDirective>> {
+    ) -> Result<ReconcileDirectives> {
         self.role = resp.role;
         if !resp.tailnet_ip.is_empty() {
             self.tailnet_ip.clone_from(&resp.tailnet_ip);
@@ -196,27 +230,48 @@ impl LeaseReconciler {
         self.cache.active = desired_map;
         save_cache(&self.cache_path, &self.cache)?;
 
-        // 8. Check for agent self-upgrade directive.
+        // 8. Check for agent self-upgrade and k3s upgrade directives.
+        let mut directives = ReconcileDirectives::default();
+
         if let (Some(ref target_ver), Some(ref url), Some(ref sha)) = (
             &resp.target_agent_version,
             &resp.target_agent_url,
             &resp.target_agent_sha256,
         ) {
             if target_ver != &self.current_version {
-                return Ok(Some(UpgradeDirective {
+                directives.agent_upgrade = Some(UpgradeDirective {
                     target_version: target_ver.clone(),
                     binary_url: url.clone(),
                     sha256: sha.clone(),
-                }));
+                });
             }
         }
 
-        Ok(None)
+        if let Some(ref target_k3s) = resp.target_k3s_version {
+            let trimmed = target_k3s.trim();
+            if !trimmed.is_empty()
+                && self
+                    .current_k3s_version
+                    .as_deref()
+                    .map(normalize_k3s_version)
+                    != Some(normalize_k3s_version(trimmed))
+            {
+                directives.k3s_upgrade = Some(K3sUpgradeDirective {
+                    target_version: trimmed.to_string(),
+                });
+            }
+        }
+
+        Ok(directives)
     }
 
     pub fn apply_upgrade(&self, binary_bytes: &[u8], expected_sha256: &str) -> Result<()> {
         self.backend
             .apply_agent_upgrade(binary_bytes, expected_sha256)
+    }
+
+    pub fn apply_k3s_upgrade(&self, target_version: &str, install_url: &str) -> Result<()> {
+        self.backend.apply_k3s_upgrade(target_version, install_url)
     }
 }
 

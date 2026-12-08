@@ -4,11 +4,11 @@ use base64::Engine;
 use chrono::{Duration, Utc};
 use groupcloud_tailnet::MockTailnetProvider;
 use groupcloud_types::{
-    AgentSyncRequest, EnrollRequest, GatewayRequest, GatewayResponse, LeaseTarget, NodePhase,
-    MIN_UID,
+    AgentSyncRequest, EnrollRequest, GatewayRequest, GatewayResponse, HealthSeverity, LeaseTarget,
+    NodePhase, MIN_UID,
 };
 use groupcloudd::service::{GroupcloudService, ServiceConfig};
-use groupcloudd::store::MemoryStateStore;
+use groupcloudd::store::{MemoryStateStore, StateStore};
 
 fn make_ed25519_key(seed: u8) -> String {
     let mut wire = Vec::new();
@@ -249,6 +249,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
                 k3s_version: None,
                 active_leases: vec![],
                 cleaned_leases: vec![],
+                reboot_required: false,
             },
         )
         .await;
@@ -264,6 +265,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
                 k3s_version: Some("v1.31.4+k3s1".to_string()),
                 active_leases: vec![],
                 cleaned_leases: vec![],
+                reboot_required: false,
             },
         )
         .await
@@ -328,6 +330,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
                 k3s_version: None,
                 active_leases: vec![lease.lease_name.clone()],
                 cleaned_leases: vec![],
+                reboot_required: false,
             },
         )
         .await
@@ -354,6 +357,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
                 k3s_version: None,
                 active_leases: vec![admin_lease.lease_name.clone()],
                 cleaned_leases: vec![lease.lease_name],
+                reboot_required: false,
             },
         )
         .await
@@ -415,6 +419,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
                 k3s_version: None,
                 active_leases: vec![],
                 cleaned_leases: vec![],
+                reboot_required: false,
             },
         )
         .await
@@ -442,4 +447,514 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
         .await
         .contains(&"dev-eu-1".to_string()));
     assert_eq!(tailnet.revoked_key_ids().await.len(), 1);
+}
+
+#[tokio::test]
+async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
+    let (svc, store, _tailnet, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+
+    // Enroll two workers: worker-1 (healthy initially) and worker-2 (vanished later).
+    let enroll_worker = |name: &str, ip: &str| {
+        let svc = svc.clone();
+        let name = name.to_string();
+        let ip = ip.to_string();
+        async move {
+            let GatewayResponse::JoinSnippet(s) = svc
+                .handle_gateway_rpc(
+                    "alice",
+                    GatewayRequest::NodeJoin {
+                        site: "hetzner-fsn1".to_string(),
+                        region: Some("eu".to_string()),
+                        node_name_hint: Some(name.clone()),
+                        ttl_hours: Some(1),
+                    },
+                )
+                .await
+            else {
+                panic!("expected JoinSnippet");
+            };
+            svc.handle_enroll(EnrollRequest {
+                join_token: extract_join_token(&s.cloud_init_script),
+                hostname: name,
+                arch: "x86_64".to_string(),
+                tailnet_ip: ip,
+                tailnet_device_id: None,
+            })
+            .await
+            .expect("enroll")
+        }
+    };
+
+    let w1 = enroll_worker("worker-1", "100.64.0.11").await;
+    let w2 = enroll_worker("worker-2", "100.64.0.12").await;
+
+    // Sync both nodes cleanly.
+    for (w, ver) in [(&w1, "v1.31.4+k3s1"), (&w2, "v1.31.4+k3s1")] {
+        svc.handle_agent_sync(
+            &w.agent_token,
+            AgentSyncRequest {
+                node_name: w.node_name.clone(),
+                agent_version: "0.1.0".to_string(),
+                k3s_version: Some(ver.to_string()),
+                active_leases: vec![],
+                cleaned_leases: vec![],
+                reboot_required: false,
+            },
+        )
+        .await
+        .expect("sync");
+    }
+
+    // Healthy cluster digest via GatewayRequest::Doctor.
+    let GatewayResponse::Doctor(healthy_report) = svc
+        .handle_gateway_rpc("alice", GatewayRequest::Doctor)
+        .await
+    else {
+        panic!("expected Doctor response");
+    };
+    assert!(healthy_report.healthy);
+    assert_eq!(healthy_report.findings, Vec::new());
+
+    // 1. Trigger reboot_required on worker-1 and verify NodeList + doctor reflect it.
+    svc.handle_agent_sync(
+        &w1.agent_token,
+        AgentSyncRequest {
+            node_name: "worker-1".to_string(),
+            agent_version: "0.1.0".to_string(),
+            k3s_version: Some("k3s version v1.31.4+k3s1 (abc123)".to_string()),
+            active_leases: vec![],
+            cleaned_leases: vec![],
+            reboot_required: true,
+        },
+    )
+    .await
+    .expect("sync reboot");
+
+    let GatewayResponse::Nodes(nodes) = svc
+        .handle_gateway_rpc("alice", GatewayRequest::NodeList)
+        .await
+    else {
+        panic!("expected Nodes");
+    };
+    let w1_summary = nodes
+        .iter()
+        .find(|n| n.node_name == "worker-1")
+        .expect("worker-1");
+    assert!(w1_summary.reboot_required);
+
+    // 2. Introduce agent + k3s version drift on worker-1.
+    let mut w1_crd = store
+        .get_node("worker-1")
+        .await
+        .expect("get")
+        .expect("node");
+    w1_crd.spec.target_agent_version = Some("0.2.0".to_string());
+    w1_crd.spec.target_k3s_version = Some("v1.32.0+k3s1".to_string());
+    store.upsert_node(&w1_crd).await.expect("upsert");
+
+    // 3. Create a 1-day lease on worker-1 (expiring within 24h -> Info finding).
+    let GatewayResponse::Lease(_) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::LeaseCreate {
+                target: LeaseTarget::Node("worker-1".to_string()),
+                days: 1,
+                privileged: false,
+            },
+        )
+        .await
+    else {
+        panic!("expected Lease");
+    };
+
+    // 4. Mark worker-2 as Vanished.
+    let mut w2_crd = store
+        .get_node("worker-2")
+        .await
+        .expect("get")
+        .expect("node");
+    let mut w2_st = w2_crd.status.clone().unwrap_or_default();
+    w2_st.ready = false;
+    w2_st.phase = NodePhase::Vanished;
+    w2_crd.status = Some(w2_st);
+    store.update_node_status(&w2_crd).await.expect("vanish");
+
+    // 5. Evaluate doctor 6 minutes in the future so worker-1 also triggers stale heartbeat (> 5m).
+    let report = svc
+        .doctor(Utc::now() + Duration::minutes(6))
+        .await
+        .expect("doctor");
+    assert!(!report.healthy);
+
+    let has = |sev: HealthSeverity, comp: &str, needle: &str| {
+        report
+            .findings
+            .iter()
+            .any(|f| f.severity == sev && f.component == comp && f.message.contains(needle))
+    };
+    assert!(has(HealthSeverity::Critical, "node/worker-1", "stale"));
+    assert!(has(HealthSeverity::Warning, "node/worker-1", "reboot"));
+    assert!(has(
+        HealthSeverity::Warning,
+        "node/worker-1",
+        "agent version drift"
+    ));
+    assert!(has(
+        HealthSeverity::Warning,
+        "node/worker-1",
+        "k3s version drift"
+    ));
+    assert!(has(HealthSeverity::Critical, "node/worker-2", "vanished"));
+    assert!(report.findings.iter().any(|f| {
+        f.severity == HealthSeverity::Info
+            && f.component.starts_with("lease/")
+            && f.message.contains("expires within 24h")
+    }));
+}
+
+#[tokio::test]
+async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    let received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_clone = received.clone();
+    let app = Router::new().route(
+        "/hook",
+        post(move |Json(payload): Json<serde_json::Value>| {
+            let recv = recv_clone.clone();
+            async move {
+                recv.lock().await.push(payload);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("groupcloud-agent-x86_64"), b"bin").expect("bin");
+    let store = Arc::new(MemoryStateStore::new());
+    let tailnet = Arc::new(MockTailnetProvider::default());
+    let svc = GroupcloudService::new(
+        store,
+        tailnet,
+        ServiceConfig {
+            cluster_name: "alert-test".to_string(),
+            agent_binaries_dir: tmp.path().to_path_buf(),
+            alert_webhook_url: Some(format!("http://{addr}/hook")),
+            ..ServiceConfig::default()
+        },
+    );
+
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    let GatewayResponse::JoinSnippet(s) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::NodeJoin {
+                site: "dc".to_string(),
+                region: None,
+                node_name_hint: Some("worker-a".to_string()),
+                ttl_hours: Some(1),
+            },
+        )
+        .await
+    else {
+        panic!("expected snippet");
+    };
+    let enrolled = svc
+        .handle_enroll(EnrollRequest {
+            join_token: extract_join_token(&s.cloud_init_script),
+            hostname: "worker-a".to_string(),
+            arch: "x86_64".to_string(),
+            tailnet_ip: "100.64.0.50".to_string(),
+            tailnet_device_id: None,
+        })
+        .await
+        .expect("enroll");
+
+    // Healthy sync -> no alerts fired.
+    svc.handle_agent_sync(
+        &enrolled.agent_token,
+        AgentSyncRequest {
+            node_name: "worker-a".to_string(),
+            agent_version: "0.1.0".to_string(),
+            k3s_version: Some("v1.31.4+k3s1".to_string()),
+            active_leases: vec![],
+            cleaned_leases: vec![],
+            reboot_required: false,
+        },
+    )
+    .await
+    .expect("healthy sync");
+    let now = Utc::now();
+    svc.reconcile_once(now).await.expect("reconcile healthy");
+    assert_eq!(received.lock().await.len(), 0);
+
+    // Transition to degraded (reboot_required = true) -> fires exactly ONCE across 3 ticks!
+    svc.handle_agent_sync(
+        &enrolled.agent_token,
+        AgentSyncRequest {
+            node_name: "worker-a".to_string(),
+            agent_version: "0.1.0".to_string(),
+            k3s_version: Some("v1.31.4+k3s1".to_string()),
+            active_leases: vec![],
+            cleaned_leases: vec![],
+            reboot_required: true,
+        },
+    )
+    .await
+    .expect("degraded sync");
+    svc.reconcile_once(now).await.expect("tick 1");
+    svc.reconcile_once(now + Duration::seconds(10))
+        .await
+        .expect("tick 2");
+    svc.reconcile_once(now + Duration::seconds(20))
+        .await
+        .expect("tick 3");
+    assert_eq!(received.lock().await.len(), 1);
+    assert_eq!(received.lock().await[0]["cluster"], "alert-test");
+    assert_eq!(received.lock().await[0]["status"], "degraded");
+
+    // Findings change (stale heartbeat added at +6m) -> fires a 2nd alert!
+    svc.reconcile_once(now + Duration::minutes(6))
+        .await
+        .expect("tick degraded change");
+    assert_eq!(received.lock().await.len(), 2);
+
+    // Recover to healthy -> resets fingerprint; subsequent degradation fires again!
+    svc.handle_agent_sync(
+        &enrolled.agent_token,
+        AgentSyncRequest {
+            node_name: "worker-a".to_string(),
+            agent_version: "0.1.0".to_string(),
+            k3s_version: Some("v1.31.4+k3s1".to_string()),
+            active_leases: vec![],
+            cleaned_leases: vec![],
+            reboot_required: false,
+        },
+    )
+    .await
+    .expect("recover sync");
+    svc.reconcile_once(Utc::now())
+        .await
+        .expect("reconcile recovered");
+    assert_eq!(received.lock().await.len(), 2);
+
+    svc.handle_agent_sync(
+        &enrolled.agent_token,
+        AgentSyncRequest {
+            node_name: "worker-a".to_string(),
+            agent_version: "0.1.0".to_string(),
+            k3s_version: Some("v1.31.4+k3s1".to_string()),
+            active_leases: vec![],
+            cleaned_leases: vec![],
+            reboot_required: true,
+        },
+    )
+    .await
+    .expect("degrade again");
+    svc.reconcile_once(Utc::now())
+        .await
+        .expect("reconcile degraded again");
+    assert_eq!(received.lock().await.len(), 3);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout() {
+    let (svc, store, _tailnet, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberAdd {
+                username: "bob".to_string(),
+                ssh_public_keys: vec![make_ed25519_key(2)],
+                admin: false,
+                tailnet_email: None,
+                quota: None,
+            },
+        )
+        .await;
+
+    // Enroll three workers: w1 (active), w2 (active), w3 (retired).
+    let mut tokens = std::collections::HashMap::new();
+    for (name, ip) in [
+        ("worker-1", "100.64.0.21"),
+        ("worker-2", "100.64.0.22"),
+        ("worker-3", "100.64.0.23"),
+    ] {
+        let GatewayResponse::JoinSnippet(s) = svc
+            .handle_gateway_rpc(
+                "alice",
+                GatewayRequest::NodeJoin {
+                    site: "dc".to_string(),
+                    region: None,
+                    node_name_hint: Some(name.to_string()),
+                    ttl_hours: Some(1),
+                },
+            )
+            .await
+        else {
+            panic!("expected JoinSnippet");
+        };
+        let enrolled = svc
+            .handle_enroll(EnrollRequest {
+                join_token: extract_join_token(&s.cloud_init_script),
+                hostname: name.to_string(),
+                arch: "x86_64".to_string(),
+                tailnet_ip: ip.to_string(),
+                tailnet_device_id: None,
+            })
+            .await
+            .expect("enroll");
+        svc.handle_agent_sync(
+            &enrolled.agent_token,
+            AgentSyncRequest {
+                node_name: name.to_string(),
+                agent_version: "0.1.0".to_string(),
+                k3s_version: Some("v1.31.4+k3s1".to_string()),
+                active_leases: vec![],
+                cleaned_leases: vec![],
+                reboot_required: false,
+            },
+        )
+        .await
+        .expect("sync");
+        tokens.insert(name.to_string(), enrolled.agent_token);
+    }
+
+    // Retire worker-3 so fleet rollout must skip it.
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::NodeRetire {
+                node_name: "worker-3".to_string(),
+            },
+        )
+        .await;
+
+    // 1. Non-admin bob MUST be forbidden from scheduling upgrades.
+    let denied = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: Some("0.2.0".to_string()),
+                target_k3s_version: None,
+                nodes: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(denied, GatewayResponse::Error(e) if e.code == "forbidden"));
+
+    // 2. Empty version payload MUST be rejected.
+    let empty_req = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: None,
+                target_k3s_version: None,
+                nodes: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(empty_req, GatewayResponse::Error(e) if e.code == "bad_request"));
+
+    // 3. Unknown or retired node in explicit subset MUST fail.
+    let missing_node = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: None,
+                target_k3s_version: Some("v1.32.0+k3s1".to_string()),
+                nodes: vec!["nonexistent".to_string()],
+            },
+        )
+        .await;
+    assert!(matches!(missing_node, GatewayResponse::Error(e) if e.code == "not_found"));
+
+    let retired_node = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: None,
+                target_k3s_version: Some("v1.32.0+k3s1".to_string()),
+                nodes: vec!["worker-3".to_string()],
+            },
+        )
+        .await;
+    assert!(matches!(retired_node, GatewayResponse::Error(e) if e.code == "bad_request"));
+
+    // 4. Subset upgrade schedules only worker-1.
+    let subset_resp = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: Some("0.2.0".to_string()),
+                target_k3s_version: None,
+                nodes: vec!["worker-1".to_string()],
+            },
+        )
+        .await;
+    assert!(matches!(subset_resp, GatewayResponse::Ok { ref message } if message.contains('1')));
+
+    let w1 = store.get_node("worker-1").await.expect("get").expect("w1");
+    let w2 = store.get_node("worker-2").await.expect("get").expect("w2");
+    assert_eq!(w1.spec.target_agent_version.as_deref(), Some("0.2.0"));
+    assert_eq!(w2.spec.target_agent_version, None);
+
+    // 5. Fleet-wide k3s upgrade schedules all 2 active non-retired nodes (skipping worker-3).
+    let fleet_resp = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: None,
+                target_k3s_version: Some("v1.32.1+k3s1".to_string()),
+                nodes: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(fleet_resp, GatewayResponse::Ok { ref message } if message.contains('2')));
+
+    let w1 = store.get_node("worker-1").await.expect("get").expect("w1");
+    let w2 = store.get_node("worker-2").await.expect("get").expect("w2");
+    let w3 = store.get_node("worker-3").await.expect("get").expect("w3");
+    assert_eq!(w1.spec.target_agent_version.as_deref(), Some("0.2.0"));
+    assert_eq!(w1.spec.target_k3s_version.as_deref(), Some("v1.32.1+k3s1"));
+    assert_eq!(w2.spec.target_k3s_version.as_deref(), Some("v1.32.1+k3s1"));
+    assert_eq!(w3.spec.target_k3s_version, None);
+
+    // 6. Agent sync delivers the scheduled target versions to worker-1.
+    let sync = svc
+        .handle_agent_sync(
+            &tokens["worker-1"],
+            AgentSyncRequest {
+                node_name: "worker-1".to_string(),
+                agent_version: "0.1.0".to_string(),
+                k3s_version: Some("v1.31.4+k3s1".to_string()),
+                active_leases: vec![],
+                cleaned_leases: vec![],
+                reboot_required: false,
+            },
+        )
+        .await
+        .expect("sync");
+    assert_eq!(sync.target_agent_version.as_deref(), Some("0.2.0"));
+    assert_eq!(sync.target_k3s_version.as_deref(), Some("v1.32.1+k3s1"));
+    assert!(sync.target_agent_url.is_some());
+    assert!(sync.target_agent_sha256.is_some());
 }

@@ -183,6 +183,8 @@ pub struct ManagedNodeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     pub role: NodeRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     pub tailnet_ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet_device_id: Option<String>,
@@ -209,6 +211,8 @@ pub struct ManagedNodeStatus {
     pub agent_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k3s_version: Option<String>,
+    #[serde(default)]
+    pub reboot_required: bool,
     #[serde(default)]
     pub phase: NodePhase,
 }

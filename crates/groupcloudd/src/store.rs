@@ -108,15 +108,15 @@ impl StateStore for KubeStateStore {
             crds.patch(&name, &ss, &Patch::Apply(&crd)).await?;
             info!(crd = %name, "applied CRD");
         }
-        // Wait for all freshly registered CRDs to become Established so immediate API calls
-        // do not encounter 429 "storage is (re)initializing" on a brand-new k3s server.
+        // Wait for all freshly registered CRDs to become Established AND for their API
+        // storage caches to finish initializing (avoids transient 429 "storage is (re)initializing").
         for name in [
             "members.groupcloud.io",
             "jointokens.groupcloud.io",
             "managednodes.groupcloud.io",
             "leases.groupcloud.io",
         ] {
-            for _ in 0..30 {
+            for _ in 0..40 {
                 if let Ok(obj) = crds.get(name).await {
                     let established = obj
                         .status
@@ -133,6 +133,29 @@ impl StateStore for KubeStateStore {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
+        }
+        let lp = ListParams::default().limit(1);
+        for _ in 0..40 {
+            let m_ok = Api::<Member>::all(self.client.clone())
+                .list(&lp)
+                .await
+                .is_ok();
+            let t_ok = Api::<JoinToken>::all(self.client.clone())
+                .list(&lp)
+                .await
+                .is_ok();
+            let n_ok = Api::<ManagedNode>::all(self.client.clone())
+                .list(&lp)
+                .await
+                .is_ok();
+            let l_ok = Api::<Lease>::all(self.client.clone())
+                .list(&lp)
+                .await
+                .is_ok();
+            if m_ok && t_ok && n_ok && l_ok {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         Ok(())
     }

@@ -101,6 +101,7 @@
   ansible.builtin.user:
     name: groupcloud
     system: true
+    home: /
     shell: /bin/sh
     create_home: false
     state: present
@@ -278,8 +279,62 @@
     - Reload systemd
     - Restart groupcloud-agent
 
+- name: Disable and stop ssh.socket so sshd respects ListenAddress
+  ansible.builtin.systemd_service:
+    name: ssh.socket
+    enabled: false
+    masked: false
+    state: stopped
+  failed_when: false
+
+- name: Ensure /run/sshd privilege separation directory exists
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure hardened control-plane sshd global drop-in
+  ansible.builtin.template:
+    src: sshd-groupcloud-cp.conf.j2
+    dest: /etc/ssh/sshd_config.d/10-groupcloud-cp.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "/usr/sbin/sshd -t -f %s"
+  notify: Restart sshd
+
+- name: Ensure baseline control-plane AllowUsers drop-in exists
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/20-groupcloud-leases.conf
+    owner: root
+    group: root
+    mode: "0644"
+    force: false
+    content: |
+      # Managed by groupcloud-agent. Do not edit.
+      AllowUsers groupcloud gc-admin
+  notify: Restart sshd
+
+- name: Configure control-plane sshd Match blocks (gc-admin and groupcloud gateway)
+  ansible.builtin.template:
+    src: sshd-groupcloud-cp-match.conf.j2
+    dest: /etc/ssh/sshd_config.d/95-groupcloud-cp-match.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "/usr/sbin/sshd -t -f %s"
+  notify: Restart sshd
+
 - name: Flush handlers before enabling services
   ansible.builtin.meta: flush_handlers
+
+- name: Ensure ssh service is enabled and running
+  ansible.builtin.systemd_service:
+    name: ssh
+    enabled: true
+    state: started
 
 - name: Enable and start groupcloudd and groupcloud-agent
   ansible.builtin.systemd_service:
@@ -289,42 +344,6 @@
   loop:
     - groupcloudd
     - groupcloud-agent
-
-- name: Mask ssh.socket so sshd respects ListenAddress
-  ansible.builtin.systemd_service:
-    name: ssh.socket
-    enabled: false
-    masked: true
-    state: stopped
-  failed_when: false
-
-- name: Configure hardened control-plane sshd drop-in
-  ansible.builtin.template:
-    src: sshd-groupcloud-cp.conf.j2
-    dest: /etc/ssh/sshd_config.d/10-groupcloud-cp.conf
-    owner: root
-    group: root
-    mode: "0644"
-    validate: "/usr/sbin/sshd -t -f %s"
-  notify: Reload sshd
-
-- name: Ensure baseline control-plane AllowUsers drop-in exists
-  ansible.builtin.copy:
-    dest: /etc/ssh/sshd_config.d/90-groupcloud-leases.conf
-    owner: root
-    group: root
-    mode: "0644"
-    force: false
-    content: |
-      # Initial control-plane AllowUsers (reconciled by groupcloud-agent).
-      AllowUsers groupcloud gc-admin
-  notify: Reload sshd
-
-- name: Ensure ssh service is enabled and running
-  ansible.builtin.systemd_service:
-    name: ssh
-    enabled: true
-    state: started
 
 - name: Configure tailnet-only nftables firewall
   ansible.builtin.template:

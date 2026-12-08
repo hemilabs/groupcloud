@@ -1,0 +1,42 @@
+---
+- name: Ensure groupcloud manifest directory exists
+  ansible.builtin.file:
+    path: "{{ maintenance_kured_manifest_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render kured DaemonSet and RBAC manifest
+  ansible.builtin.template:
+    src: kured.yaml.j2
+    dest: "{{ maintenance_kured_manifest_dir }}/kured.yaml"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Apply kured manifest to cluster
+  ansible.builtin.command:
+    argv:
+      - k3s
+      - kubectl
+      - apply
+      - -f
+      - "{{ maintenance_kured_manifest_dir }}/kured.yaml"
+  register: maintenance_kured_apply
+  changed_when: >-
+    'created' in maintenance_kured_apply.stdout
+    or 'configured' in maintenance_kured_apply.stdout
+
+- name: Wait for kured DaemonSet rollout
+  ansible.builtin.command:
+    argv:
+      - k3s
+      - kubectl
+      - -n
+      - "{{ maintenance_kured_namespace }}"
+      - rollout
+      - status
+      - daemonset/kured
+      - --timeout=120s
+  changed_when: false

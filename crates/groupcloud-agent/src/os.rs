@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use groupcloud_types::{
-    sha256_bytes_hex, validate_member_name, validate_ssh_public_key, validate_uid, NodeRole,
+    sha256_bytes_hex, validate_member_name, validate_ssh_public_key, validate_uid,
+    validate_version_string, NodeRole,
 };
 use tracing::{debug, info, warn};
 
 const MANAGED_KEYS_DIR: &str = "/etc/ssh/groupcloud_keys";
 const CP_ADMIN_KEYS_FILE: &str = "/etc/ssh/groupcloud_admin_keys";
-const SSHD_DROPIN_FILE: &str = "/etc/ssh/sshd_config.d/90-groupcloud-leases.conf";
+const SSHD_DROPIN_FILE: &str = "/etc/ssh/sshd_config.d/20-groupcloud-leases.conf";
 const SUDOERS_DIR: &str = "/etc/sudoers.d";
 
 /// Abstraction over host Linux user, sudoers, SSH daemon, and binary upgrade operations.
@@ -37,6 +38,10 @@ pub trait SystemBackend: Send + Sync {
     fn sync_cp_admin_keys(&self, admin_ssh_keys: &[String]) -> Result<()>;
 
     fn apply_agent_upgrade(&self, binary_bytes: &[u8], expected_sha256: &str) -> Result<()>;
+
+    fn apply_k3s_upgrade(&self, target_version: &str, install_url: &str) -> Result<()>;
+
+    fn reboot_required(&self) -> bool;
 }
 
 /// Renders the `/etc/ssh/sshd_config.d/90-groupcloud-leases.conf` drop-in for a worker or CP node.
@@ -77,7 +82,6 @@ AllowUsers {allow_list}\n"
                 format!(
                     "\nMatch User {lease_csv}\n\
     AuthorizedKeysFile {MANAGED_KEYS_DIR}/%u\n\
-    AuthorizedKeysCommand none\n\
     AllowTcpForwarding yes\n\
     PermitTTY yes\n"
                 )
@@ -100,6 +104,85 @@ impl LinuxSystemBackend {
     pub fn new(agent_binary_path: PathBuf) -> Self {
         Self { agent_binary_path }
     }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn validate_install_url(url: &str) -> Result<&str> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        bail!("invalid k3s install URL '{url}'");
+    }
+    Ok(trimmed)
+}
+
+fn parse_env_file(path: &Path) -> Vec<(String, String)> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut vars = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if key.starts_with("K3S_") {
+                let val = v.trim().trim_matches('\'').trim_matches('"');
+                vars.push((key.to_string(), val.to_string()));
+            }
+        }
+    }
+    vars
+}
+
+fn detect_k3s_exec_args() -> (String, Vec<(String, String)>) {
+    if Path::new("/etc/systemd/system/k3s.service").exists() {
+        return (
+            "server".to_string(),
+            parse_env_file(Path::new("/etc/systemd/system/k3s.service.env")),
+        );
+    }
+    let env_vars = parse_env_file(Path::new("/etc/systemd/system/k3s-agent.service.env"));
+    if Path::new("/etc/rancher/k3s/config.yaml").exists() {
+        return ("agent".to_string(), env_vars);
+    }
+    // Preserve existing ExecStart flags (e.g., --node-name, --node-ip, --flannel-iface)
+    // when k3s-agent was installed via CLI flags without /etc/rancher/k3s/config.yaml.
+    if let Ok(unit) = std::fs::read_to_string("/etc/systemd/system/k3s-agent.service") {
+        let mut flags = Vec::new();
+        for line in unit.lines() {
+            let trimmed = line.trim().trim_end_matches('\\').trim();
+            if trimmed.starts_with("'--")
+                || trimmed.starts_with("\"--")
+                || trimmed.starts_with("--")
+            {
+                let unquoted = trimmed.trim_matches('\'').trim_matches('"');
+                flags.push(unquoted.to_string());
+            }
+        }
+        if !flags.is_empty() {
+            return (format!("agent {}", flags.join(" ")), env_vars);
+        }
+    }
+    ("agent".to_string(), env_vars)
 }
 
 fn run_cmd(prog: &str, args: &[&str]) -> Result<std::process::Output> {
@@ -277,32 +360,45 @@ impl SystemBackend for LinuxSystemBackend {
         let dropin_path = Path::new(SSHD_DROPIN_FILE);
         match render_sshd_dropin(role, tailnet_ip, active_leased_users) {
             None => {
-                // Worker with 0 active leases: ensure SSH is completely stopped & disabled.
+                // Worker with 0 active leases: stop/disable ssh.socket and ssh.service separately
+                // (passing alias `sshd.service` together causes `systemctl disable` to abort!).
                 if dropin_path.exists() {
                     let _ = std::fs::remove_file(dropin_path);
                 }
-                let _ = run_cmd(
-                    "systemctl",
-                    &[
-                        "disable",
-                        "--now",
-                        "ssh.socket",
-                        "ssh.service",
-                        "sshd.service",
-                    ],
-                );
-                let _ = run_cmd("systemctl", &["mask", "ssh.socket"]);
+                let _ = run_cmd("systemctl", &["stop", "ssh.socket"]);
+                let _ = run_cmd("systemctl", &["disable", "ssh.socket"]);
+                let _ = run_cmd("systemctl", &["stop", "ssh.service"]);
+                let _ = run_cmd("systemctl", &["disable", "ssh.service"]);
+                let _ = run_cmd("pkill", &["-x", "sshd"]);
                 debug!("worker has no active leases; ensured sshd is stopped");
             }
             Some(content) => {
                 let changed = std::fs::read_to_string(dropin_path)
                     .map_or(true, |existing| existing != content);
+                let is_active = run_cmd("systemctl", &["is-active", "--quiet", "ssh.service"])
+                    .is_ok_and(|o| o.status.success());
+
+                // Fast path: nothing changed and sshd is already running — never disturb ssh.socket
+                // (on Ubuntu 24.04 `ssh.socket` has RequiredBy=ssh.service, so stopping it can tear
+                // down an active ssh.service).
+                if !changed && is_active {
+                    return Ok(());
+                }
+
                 if changed {
                     atomic_write(dropin_path, content.as_bytes(), 0o644)?;
                 }
-                // Always keep ssh.socket masked so sshd binds only ListenAddress <tailnet_ip>.
-                let _ = run_cmd("systemctl", &["stop", "ssh.socket"]);
-                let _ = run_cmd("systemctl", &["mask", "ssh.socket"]);
+
+                if !is_active && role == NodeRole::Worker {
+                    // Ensure ssh.socket is stopped/disabled before starting ssh.service on a worker
+                    // so sshd binds only ListenAddress <tailnet_ip>.
+                    let _ = run_cmd("systemctl", &["stop", "ssh.socket"]);
+                    let _ = run_cmd("systemctl", &["disable", "ssh.socket"]);
+                }
+
+                // Ensure privilege separation directory exists before `sshd -t` (required on Ubuntu 24.04).
+                std::fs::create_dir_all("/run/sshd")?;
+                std::fs::set_permissions("/run/sshd", std::fs::Permissions::from_mode(0o755))?;
 
                 // Validate sshd configuration before reload/start.
                 let check = run_cmd("sshd", &["-t"])?;
@@ -312,13 +408,9 @@ impl SystemBackend for LinuxSystemBackend {
                         String::from_utf8_lossy(&check.stderr)
                     );
                 }
-                // Reload if already active, else start.
-                let is_active = run_cmd("systemctl", &["is-active", "--quiet", "ssh.service"])
-                    .is_ok_and(|o| o.status.success());
+
                 if is_active {
-                    if changed {
-                        let _ = run_cmd("systemctl", &["reload", "ssh.service"]);
-                    }
+                    let _ = run_cmd("systemctl", &["reload", "ssh.service"]);
                 } else {
                     let _ = run_cmd("systemctl", &["start", "ssh.service"]);
                 }
@@ -364,6 +456,57 @@ impl SystemBackend for LinuxSystemBackend {
         info!(path = %self.agent_binary_path.display(), "applied verified groupcloud-agent upgrade");
         Ok(())
     }
+
+    fn apply_k3s_upgrade(&self, target_version: &str, install_url: &str) -> Result<()> {
+        let version = validate_version_string(target_version)?;
+        let url = validate_install_url(install_url)?;
+
+        // Stage the downloaded installer inside a root-only 0700 runtime directory (never /tmp)
+        // so unprivileged leased users cannot tamper with or symlink-race the script.
+        let stage_dir = Path::new("/run/groupcloud-agent");
+        std::fs::create_dir_all(stage_dir)
+            .with_context(|| format!("creating {}", stage_dir.display()))?;
+        std::fs::set_permissions(stage_dir, std::fs::Permissions::from_mode(0o700))?;
+        let tmp_script = stage_dir.join(format!("k3s-install-{}.sh", std::process::id()));
+        let _guard = TempFileGuard::new(tmp_script.clone());
+
+        let tmp_str = tmp_script
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF8 temp script path"))?;
+        let dl = run_cmd("curl", &["-fsSL", url, "-o", tmp_str])?;
+        if !dl.status.success() {
+            bail!(
+                "downloading k3s installer from {url} failed: {}",
+                String::from_utf8_lossy(&dl.stderr)
+            );
+        }
+        std::fs::set_permissions(&tmp_script, std::fs::Permissions::from_mode(0o700))?;
+
+        let (k3s_exec, extra_env) = detect_k3s_exec_args();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&tmp_script)
+            .env("INSTALL_K3S_VERSION", &version)
+            .env("INSTALL_K3S_SKIP_START", "false")
+            .env("INSTALL_K3S_EXEC", &k3s_exec);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd
+            .output()
+            .with_context(|| format!("running k3s installer for version {version}"))?;
+        if !out.status.success() {
+            bail!(
+                "k3s upgrade to {version} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        info!(version = %version, exec = %k3s_exec, "applied pinned k3s upgrade");
+        Ok(())
+    }
+
+    fn reboot_required(&self) -> bool {
+        Path::new("/var/run/reboot-required").exists()
+    }
 }
 
 /// Recorded user state in `MockSystemBackend`.
@@ -382,6 +525,9 @@ pub struct MockOsState {
     pub sshd_dropin: Option<String>,
     pub cp_admin_keys: Vec<String>,
     pub upgraded_sha256: Option<String>,
+    pub upgraded_k3s_version: Option<String>,
+    pub upgraded_k3s_install_url: Option<String>,
+    pub reboot_required: bool,
 }
 
 /// In-memory OS backend for deterministic unit testing of lease lifecycle & offline cleanup.
@@ -395,6 +541,10 @@ impl MockSystemBackend {
         Self::default()
     }
 
+    pub fn set_reboot_required(&self, required: bool) {
+        self.state.lock().expect("lock").reboot_required = required;
+    }
+
     pub fn snapshot(&self) -> MockOsState {
         let guard = self.state.lock().expect("lock");
         MockOsState {
@@ -404,6 +554,9 @@ impl MockSystemBackend {
             sshd_dropin: guard.sshd_dropin.clone(),
             cp_admin_keys: guard.cp_admin_keys.clone(),
             upgraded_sha256: guard.upgraded_sha256.clone(),
+            upgraded_k3s_version: guard.upgraded_k3s_version.clone(),
+            upgraded_k3s_install_url: guard.upgraded_k3s_install_url.clone(),
+            reboot_required: guard.reboot_required,
         }
     }
 }
@@ -467,5 +620,18 @@ impl SystemBackend for MockSystemBackend {
         }
         self.state.lock().expect("lock").upgraded_sha256 = Some(actual);
         Ok(())
+    }
+
+    fn apply_k3s_upgrade(&self, target_version: &str, install_url: &str) -> Result<()> {
+        let version = validate_version_string(target_version)?;
+        let url = validate_install_url(install_url)?;
+        let mut st = self.state.lock().expect("lock");
+        st.upgraded_k3s_version = Some(version);
+        st.upgraded_k3s_install_url = Some(url.to_string());
+        Ok(())
+    }
+
+    fn reboot_required(&self) -> bool {
+        self.state.lock().expect("lock").reboot_required
     }
 }

@@ -6,6 +6,23 @@ tls-san:
   - "{{ inventory_hostname }}"
 flannel-iface: "tailscale0"
 write-kubeconfig-mode: "0600"
+etcd-snapshot-schedule-cron: "{{ control_plane_etcd_snapshot_cron }}"
+etcd-snapshot-retention: {{ control_plane_etcd_snapshot_retention }}
+{% if control_plane_etcd_snapshot_dir | default('') | length > 0 %}
+etcd-snapshot-dir: "{{ control_plane_etcd_snapshot_dir }}"
+{% endif %}
+{% if control_plane_etcd_s3_enabled | default(false) | bool %}
+etcd-s3: true
+etcd-s3-endpoint: "{{ control_plane_etcd_s3_endpoint }}"
+etcd-s3-bucket: "{{ control_plane_etcd_s3_bucket }}"
+etcd-s3-region: "{{ control_plane_etcd_s3_region }}"
+etcd-s3-folder: "{{ control_plane_etcd_s3_folder }}"
+etcd-s3-access-key: "{{ control_plane_etcd_s3_access_key }}"
+etcd-s3-secret-key: "{{ control_plane_etcd_s3_secret_key }}"
+{% if control_plane_etcd_s3_insecure | default(false) | bool %}
+etcd-s3-insecure: true
+{% endif %}
+{% endif %}
 {% if inventory_hostname == groups['control_plane'][0] %}
 cluster-init: true
 {% else %}

@@ -3,5 +3,7 @@
   hosts: control_plane
   become: true
   serial: 1
+  vars_files:
+    - ../versions.yml
   roles:
     - role: control_plane

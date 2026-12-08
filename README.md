@@ -1,53 +1,83 @@
 # groupcloud
 
-groupcloud lets a mostly-trusted group — a company or a circle of friends —
-pool their machines into one global Kubernetes cluster. Members contribute
+groupcloud pools machines contributed by a mostly-trusted group — a company or
+a circle of friends — into one global Kubernetes cluster. Members contribute
 rented dedicated servers, idle cloud instances, and home GPU boxes, and
 everyone runs jobs, services, and dev logins on the combined capacity.
 
-Idle hardware is common: a server rented for a year and used occasionally, a
-GPU workstation busy only during work hours. groupcloud turns that capacity
-into shared compute and storage without asking the owner to give it up: an
-owner's workloads take priority on the owner's machines, and the group
-borrows whatever is idle.
+Idle hardware is common: a server rented for a year and used occasionally, or
+a GPU workstation busy only during work hours. groupcloud turns that capacity
+into shared compute without asking owners to give up priority on their own
+machines.
 
-**Status:** design stage. No code exists yet; `DESIGN.md` describes the
-architecture.
+## Goals and non-goals
 
-## How it works
+- **Goals:** Pool WAN-separated datacenter, cloud, and NAT-bound home Debian
+  or Ubuntu LTS machines using standard vendor installs; isolate member
+  workloads with namespaces, quotas, and Pod Security `baseline`; offer
+  ephemeral direct-SSH dev logins over a WireGuard tailnet while keeping
+  workers port-free by default.
+- **Non-goals:** Multi-tenant isolation against hostile tenants (the trust
+  model assumes a mostly-trusted group), custom immutable OS images, or
+  credit-based billing enforcement.
 
-1. An admin creates the cluster on a few stable datacenter machines.
-2. A member requests a join snippet and pastes it into the cloud-init field
-   of a fresh OS install at any provider. The machine hardens itself, joins
-   the cluster over WireGuard, and adds its CPUs, GPUs, and disks to the
-   pool.
-3. Members join the cluster's Tailscale network and register an SSH public
-   key with the admin. They submit work with the `groupcloud` CLI or plain
-   `kubectl`, and check out dev logins they reach directly with `ssh` and
-   `scp`.
+## Quick start
 
-## Goals
+### Members
 
-- One cluster spanning providers and home networks, including machines
-  behind NAT.
-- Joining a machine takes one paste into the vendor's standard cloud-init.
-- Contributed storage forms a replicated global pool with a shared
-  filesystem and an S3 endpoint.
-- Batch jobs, long-running services, and public ingress.
-- Dev logins checked out like library books: a developer leases a non-root
-  login for a set number of days on any box, a box in a region, one of their
-  own boxes, or a specific box, renews it as needed, and uses plain `ssh`
-  and `scp` from a laptop.
-- Per-member quotas and metering that contain a runaway job or a compromised
-  account.
+Ask a cluster admin to invite you to the tailnet and register your SSH public
+key, then initialize the CLI, tunnel the Kubernetes API, and check out a dev
+login:
 
-## Non-goals
+```bash
+# Configure CLI and kubeconfig against a control-plane node
+groupcloud init --gateway <cp-tailnet-ip> --identity ~/.ssh/id_ed25519
 
-- Isolation between hostile tenants. Members are assumed trustworthy.
-- Credits, billing, or enforced contribution ratios.
-- A web UI.
-- Multiple federated clusters. Each group runs exactly one.
+# Serve the Kubernetes API locally for unmodified kubectl and helm
+groupcloud proxy &
+export KUBECONFIG=~/.config/groupcloud/kubeconfig
+kubectl get pods
+
+# Check out a time-bounded dev SSH login (connect directly over WireGuard)
+groupcloud lease create --days 3
+```
+
+See [`doc/guide.md`](doc/guide.md) for batch jobs, services, quotas, SSH
+leases, and contributing nodes.
+
+### Developers
+
+Run the Rust linters, unit tests, shell/Ansible linters, and end-to-end test
+suites:
+
+```bash
+# Tier 1: formatting, strict clippy, unit tests, shellcheck, ansible-lint
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+shellcheck scripts/join.sh.tmpl
+(cd ansible && ansible-lint \
+  playbooks/bootstrap-control-plane.yml \
+  playbooks/upgrade-control-plane.yml)
+
+# Tier 2: containerized k3s + OpenSSH ForceCommand + CLI + kubectl
+# Requires: Docker, kubectl
+python3 tests/integration/run_k3s_integration.py
+
+# Tier 3: rootless QEMU/KVM multi-VM cluster + Headscale
+# Requires: /dev/kvm, qemu, xorriso, ansible, docker
+python3 tests/e2e/run_kvm_e2e.py
+```
 
 ## Documentation
 
-- [`DESIGN.md`](DESIGN.md): architecture, technology stack, and trade-offs.
+- [`doc/guide.md`](doc/guide.md): member guide for CLI setup, Kubernetes jobs
+  and services, SSH dev leases, and node contribution.
+- [`doc/ops.md`](doc/ops.md): admin and day-2 operations guide, Ansible
+  bootstrap and upgrades, recovery SSH, and cluster maintenance.
+- [`DESIGN.md`](DESIGN.md): system architecture, technology stack, security
+  invariants, and accepted trade-offs.
+- [`doc/roadmap.md`](doc/roadmap.md): planned Phase 2+ components and
+  milestones.
+- [`AGENTS.md`](AGENTS.md): development process, coding conventions, and
+  security guardrails.
