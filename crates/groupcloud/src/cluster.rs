@@ -317,10 +317,8 @@ fn prompt_line(prompt: &str, default: Option<&str>) -> Result<String> {
     }
 }
 
-fn default_username() -> String {
-    let raw = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "admin".to_string());
+fn default_admin_handle() -> String {
+    let raw = std::env::var("USER").unwrap_or_else(|_| "admin".to_string());
     let candidate = raw.to_ascii_lowercase();
     if validate_member_name(&candidate).is_ok() {
         candidate
@@ -358,7 +356,7 @@ pub fn run_cluster_init(opts: &ClusterInitOptions) -> Result<ClusterInitSummary>
     };
     validate_node_name(&node_name).map_err(|e| anyhow::anyhow!("invalid node name: {e}"))?;
 
-    let default_admin = default_username();
+    let default_admin = default_admin_handle();
     let bootstrap_admin = match &opts.admin {
         Some(v) => v.clone(),
         None if interactive => prompt_line("Initial admin username", Some(&default_admin))?,
@@ -672,7 +670,7 @@ pub async fn run_cluster_finish(opts: &ClusterFinishOptions) -> Result<ClusterFi
         .admin
         .clone()
         .or_else(|| pending.as_ref().map(|p| p.bootstrap_admin.clone()))
-        .unwrap_or_else(default_username);
+        .unwrap_or_else(default_admin_handle);
     validate_member_name(&bootstrap_admin)
         .map_err(|e| anyhow::anyhow!("invalid admin username: {e}"))?;
 
