@@ -720,6 +720,18 @@ dependencies = [
 [[package]]
 name = "groupcloud"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "groupcloud-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "yamux",
+]
 
 [[package]]
 name = "groupcloud-agent"
