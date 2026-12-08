@@ -57,7 +57,7 @@ impl CliConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| {
             format!(
-                "reading CLI config at {} (run `groupcloud init --gateway <host>` first)",
+                "reading CLI config at {} (run `gcl init --gateway <host>` or `gcl clu finish` first)",
                 path.display()
             )
         })?;
@@ -75,7 +75,7 @@ impl CliConfig {
     }
 
     /// Renders a standard kubeconfig YAML pointing `kubectl` and `helm` at the local
-    /// `groupcloud proxy` listener (`http://<proxy_addr>`).
+    /// `gcl proxy` listener (`http://<proxy_addr>`).
     pub fn render_kubeconfig(&self, proxy_addr_override: Option<&str>) -> String {
         let cluster = self.cluster_name.as_deref().unwrap_or("groupcloud");
         let addr = proxy_addr_override.unwrap_or(&self.local_proxy_addr);

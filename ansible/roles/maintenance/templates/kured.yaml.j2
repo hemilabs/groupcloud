@@ -89,7 +89,7 @@ spec:
       containers:
         - name: kured
           image: "{{ maintenance_kured_image }}:{{ maintenance_kured_version }}"
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: {{ 'Always' if maintenance_kured_version == 'latest' else 'IfNotPresent' }}
           securityContext:
             privileged: true
           env:

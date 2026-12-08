@@ -6,19 +6,23 @@ over a rootless QEMU SLIRP + multicast L2 LAN, backed by an ephemeral Headscale
 container acting as the Tailscale control server.
 
 End-to-end assertions:
-1. Real Ansible playbook (`ansible/playbooks/bootstrap-control-plane.yml`) bootstraps
-   cp-1 (Tailscale/Headscale, k3s server, groupcloudd, groupcloud-agent, hardened sshd,
-   gc-admin recovery user, nftables, unattended-upgrades).
-2. Real `groupcloud` CLI authenticates as admin `alice` and adds non-admin `bob`.
-3. `bob` mints a single-use cloud-init join snippet (`groupcloud node join --site home`),
-   which runs verbatim on fresh `worker-1` (hardening, SSH disabled, nftables, Tailscale
-   join, `/enroll`, SHA-256 verified `groupcloud-agent`, `k3s-agent`).
+1. Zero-Ansible `gcl clu init` generates a secret-free Stage-1 cloud-init zipfile
+   which runs on `cp-1`, followed by `gcl clu finish ubuntu@127.0.0.1` over plain
+   SSH (Tailscale/Headscale, floating k3s server, groupcloudd, live gateway
+   verification gate prior to lockdown, hardened sshd, gc-admin recovery user,
+   nftables, unattended-upgrades, groupcloud-agent, and automatic local CLI config).
+2. Real `gcl` CLI authenticates as admin `alice` using auto-saved config and adds
+   non-admin `bob`.
+3. `bob` mints a single-use worker bundle (`gcl node init --site home`), extracts
+   `cloud-init.sh`, and runs it verbatim on fresh `worker-1` (hardening, SSH
+   disabled, nftables, Tailscale join, `/enroll`, SHA-256 verified `groupcloud-agent`,
+   `k3s-agent`).
 4. `worker-1` joins k3s Ready with `groupcloud.io/owner=bob` and `groupcloud.io/site=home`.
 5. Security invariant: `worker-1` refuses TCP port 22 by default (no SSH listening).
-6. Dev lease (`groupcloud lease create --own --days 1`): `bob` connects via plain `ssh`
+6. Dev lease (`gcl lease create --own --days 1`): `bob` connects via plain `ssh`
    and `scp` over WireGuard to `bob@<worker-tailnet-ip>`, verifies consistent UID and
    that `sudo -n true` fails (non-root).
-7. Lease release (`groupcloud lease release`): `worker-1` closes SSH again (port 22
+7. Lease release (`gcl lease release`): `worker-1` closes SSH again (port 22
    refused) and wipes `bob`'s account and home directory.
 8. Admin privileged lease (`--admin`): `alice` checks out a privileged lease on `worker-1`,
    runs `sudo id` successfully, verifies `bob` and `/home/bob` are gone, and verifies
@@ -40,6 +44,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -511,7 +516,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
 
     try:
-        for tool in ("qemu-system-x86_64", "qemu-img", "xorriso", "ansible-playbook", "docker", "kubectl"):
+        for tool in ("qemu-system-x86_64", "qemu-img", "xorriso", "docker", "kubectl"):
             if shutil.which(tool) is None:
                 raise RuntimeError(f"required tool not found in PATH: {tool}")
 
@@ -519,7 +524,7 @@ def main() -> int:
         log("Building workspace binaries...")
         run_cmd(["cargo", "build", "--workspace"], env={"CARGO_TERM_COLOR": "never"})
         bin_dir = REPO_ROOT / "target" / "debug"
-        groupcloud_bin = bin_dir / "groupcloud"
+        groupcloud_bin = bin_dir / "gcl"
 
         base_img = ensure_base_image()
         tmp = cleanup.register_tempdir(Path(tempfile.mkdtemp(prefix="groupcloud-e2e-")))
@@ -550,7 +555,7 @@ def main() -> int:
             instance_id="gc-cp-1",
             hostname="cp-1",
             lan_ip_cidr="192.168.77.10/24",
-            bootstrap_pubkey=boot_pub,
+            bootstrap_pubkey=alice_pub,
         )
         make_nocloud_iso(
             worker_iso,
@@ -588,73 +593,13 @@ def main() -> int:
             cpus=2,
         )
 
-        wait_for_ssh("127.0.0.1", cp_ssh_port, "root", boot_key, timeout=180.0)
+        wait_for_ssh("127.0.0.1", cp_ssh_port, "ubuntu", alice_key, timeout=180.0)
         wait_for_ssh("127.0.0.1", worker_ssh_port, "root", boot_key, timeout=180.0)
-        log("Both Ubuntu 24.04 KVM VMs booted and SSH bootstrap ready.")
+        log("Both Ubuntu KVM VMs booted and SSH bootstrap ready.")
 
-        # 5. Run the real Ansible playbook to bootstrap cp-1!
-        inv_path = tmp / "inventory.yml"
-        inv_path.write_text(
-            json.dumps(
-                {
-                    "all": {
-                        "vars": {
-                            "control_plane_cluster_name": "kvm-e2e",
-                            "control_plane_site": "datacenter-e2e",
-                            "control_plane_bootstrap_admin": "alice",
-                            "control_plane_bootstrap_admin_email": "groupcloud",
-                            "control_plane_bootstrap_admin_keys": [alice_pub],
-                            "control_plane_tailnet_provider": "headscale",
-                            "control_plane_tailscale_auth_key": cp_auth_key,
-                            "control_plane_tailscale_login_server": hs_vm_url,
-                            "control_plane_headscale_api_base": hs_vm_url,
-                            "control_plane_headscale_api_key": hs_api_key,
-                            "control_plane_headscale_user": "groupcloud",
-                            "control_plane_local_bin_dir": str(bin_dir),
-                            "control_plane_reconcile_interval_secs": 5,
-                            # Permit the QEMU SLIRP management channel (10.0.2.15:22) so the host
-                            # test driver can invoke groupcloud CLI & gc-admin recovery SSH.
-                            "control_plane_extra_ssh_listen_addresses": ["10.0.2.15"],
-                            "control_plane_extra_nft_input_rules": [
-                                "ip saddr 10.0.2.0/24 tcp dport 22 accept",
-                                "ip saddr 192.168.77.0/24 accept",
-                            ],
-                        },
-                        "children": {
-                            "control_plane": {
-                                "hosts": {
-                                    "cp-1": {
-                                        "ansible_host": "127.0.0.1",
-                                        "ansible_port": cp_ssh_port,
-                                        "ansible_user": "root",
-                                        "ansible_ssh_private_key_file": str(boot_key),
-                                        "ansible_ssh_common_args": (
-                                            "-o StrictHostKeyChecking=no "
-                                            "-o UserKnownHostsFile=/dev/null"
-                                        ),
-                                    }
-                                }
-                            }
-                        },
-                    }
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        log("Running Ansible playbook bootstrap-control-plane.yml against cp-1...")
-        run_cmd(
-            [
-                "ansible-playbook",
-                "-i",
-                str(inv_path),
-                "playbooks/bootstrap-control-plane.yml",
-            ],
-            cwd=REPO_ROOT / "ansible",
-        )
-        log("Ansible bootstrapped cp-1 successfully!")
-
-        # 6. Configure groupcloud CLI on host against cp-1's real OpenSSH gateway.
+        # 5. Bootstrap cp-1 using zero-Ansible `gcl clu init` -> Stage-1 cloud-init -> `gcl clu finish`!
+        clu_zip = tmp / "groupcloud-clu-init.zip"
+        pending_state = tmp / "pending-cluster.json"
         alice_cfg = tmp / "alice.json"
         bob_cfg = tmp / "bob.json"
         ssh_opts = [
@@ -663,21 +608,106 @@ def main() -> int:
             "--ssh-arg=-o",
             "--ssh-arg=UserKnownHostsFile=/dev/null",
         ]
+
+        log("Running `gcl clu init` to produce secret-free Stage-1 cloud-init zip...")
+        run_cmd(
+            [
+                str(groupcloud_bin),
+                "--identity",
+                str(alice_key),
+                "clu",
+                "init",
+                "--cluster-name",
+                "kvm-e2e",
+                "--site",
+                "datacenter-e2e",
+                "--node-name",
+                "cp-1",
+                "--admin",
+                "alice",
+                "--email",
+                "groupcloud",
+                "--ssh-key-file",
+                f"{alice_key}.pub",
+                "--tailnet-provider",
+                "headscale",
+                "--tailnet-login-server",
+                hs_vm_url,
+                "--headscale-api-base",
+                hs_vm_url,
+                "--headscale-user",
+                "groupcloud",
+                "--release-base-url",
+                "",
+                "--output",
+                str(clu_zip),
+                "--state-file",
+                str(pending_state),
+                "--non-interactive",
+            ]
+        )
+
+        with zipfile.ZipFile(clu_zip) as zf:
+            assert zf.testzip() is None, "clu init zip CRC check failed"
+            assert zf.namelist() == ["cloud-init.sh", "README.txt"], zf.namelist()
+            cp_prep_script = zf.read("cloud-init.sh").decode("utf-8")
+        assert cp_auth_key not in cp_prep_script, "Stage-1 cloud-init must be secret-free"
+        assert hs_api_key not in cp_prep_script, "Stage-1 cloud-init must be secret-free"
+
+        log("Running Stage-1 secret-free cloud-init.sh on cp-1...")
+        ssh_exec(
+            "127.0.0.1",
+            cp_ssh_port,
+            "ubuntu",
+            alice_key,
+            "sudo bash -s",
+            input_text=cp_prep_script,
+        )
+
+        log("Running `gcl clu finish ubuntu@127.0.0.1` (zero Ansible, live gateway check + lockdown)...")
         run_cmd(
             [
                 str(groupcloud_bin),
                 "--config",
                 str(alice_cfg),
-                "init",
                 "--gateway",
                 "127.0.0.1",
-                "--port",
+                "--gateway-port",
                 str(cp_ssh_port),
                 "--identity",
                 str(alice_key),
+                "clu",
+                "finish",
+                "ubuntu@127.0.0.1",
+                "--port",
+                str(cp_ssh_port),
+                "--state-file",
+                str(pending_state),
+                "--local-bin-dir",
+                str(bin_dir),
+                "--tailnet-auth-key",
+                cp_auth_key,
+                "--headscale-api-key",
+                hs_api_key,
+                # Permit the QEMU SLIRP management channel (10.0.2.15:22) so the host
+                # test driver can invoke gcl CLI & gc-admin recovery SSH.
+                "--extra-ssh-listen",
+                "10.0.2.15",
+                "--extra-nft-rule",
+                "ip saddr 10.0.2.0/24 tcp dport 22 accept",
+                "--extra-nft-rule",
+                "ip saddr 192.168.77.0/24 accept",
                 *ssh_opts,
+                "--non-interactive",
             ]
         )
+        log("`gcl clu finish` bootstrapped and locked down cp-1 successfully!")
+
+        # 6. Verify auto-saved alice CLI config works immediately without a separate `gcl init`.
+        st_out = run_cmd([str(groupcloud_bin), "--config", str(alice_cfg), "--json", "status"]).stdout
+        st_json = json.loads(st_out)
+        assert st_json["cluster_name"] == "kvm-e2e", st_json
+        assert st_json["caller"] == "alice", st_json
 
         # Alice adds non-admin member bob.
         run_cmd(
@@ -710,23 +740,29 @@ def main() -> int:
             ]
         )
 
-        # 7. Bob mints the real single-use join script and executes it on worker-1!
-        join_script = run_cmd(
+        # 7. Bob runs `gcl node init` to mint a worker zipfile and executes cloud-init.sh on worker-1!
+        worker_zip = tmp / "worker-1.zip"
+        run_cmd(
             [
                 str(groupcloud_bin),
                 "--config",
                 str(bob_cfg),
                 "node",
-                "join",
+                "init",
                 "--site",
                 "home",
                 "--region",
                 "us",
                 "--name",
                 "worker-1",
-                "--raw",
+                "--output",
+                str(worker_zip),
             ]
-        ).stdout
+        )
+        with zipfile.ZipFile(worker_zip) as zf:
+            assert zf.testzip() is None, "node init zip CRC check failed"
+            assert zf.namelist() == ["cloud-init.sh", "README.txt"], zf.namelist()
+            join_script = zf.read("cloud-init.sh").decode("utf-8")
         log("Running rendered join script verbatim on worker-1 (hardening, Tailscale, enroll, k3s-agent)...")
         # Run join script in its own systemd unit so stopping ssh.service in Step 2 never kills it,
         # and tee output to /dev/ttyS0 (worker-1-serial.log) for diagnostics.

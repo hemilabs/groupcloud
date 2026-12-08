@@ -230,7 +230,7 @@ def main() -> int:
         run_cmd(["cargo", "build", "--workspace"], env={"CARGO_TERM_COLOR": "never"})
         bin_dir = REPO_ROOT / "target" / "debug"
         groupcloudd_bin = bin_dir / "groupcloudd"
-        groupcloud_bin = bin_dir / "groupcloud"
+        groupcloud_bin = bin_dir / "gcl"
         agent_bin = bin_dir / "groupcloud-agent"
         for b in (groupcloudd_bin, groupcloud_bin, agent_bin):
             assert b.is_file(), f"missing binary {b}"
@@ -494,7 +494,7 @@ exec /usr/sbin/sshd -D -e
         assert denied.returncode != 0 and "forbidden" in denied.stderr.lower(), denied.stderr
         log("RBAC verified: non-admin bob rejected from member add.")
 
-        # 6. Start `groupcloud proxy` for bob and test unmodified `kubectl` + Pod Security baseline.
+        # 6. Start `gcl proxy` for bob and test unmodified `kubectl` + Pod Security baseline.
         bob_proxy_port = find_free_port()
         bob_kc = tmp / "bob.kubeconfig"
         run_cmd(

@@ -6,16 +6,16 @@ services, compute quotas, SSH dev leases, and node contribution.
 ## CLI setup
 
 Ask a cluster admin to invite you to the cluster's Tailscale network (tailnet)
-and register your SSH public key with `groupcloud member add`.
+and register your SSH public key with `gcl member add`.
 
-Connect your machine to the tailnet, install the `groupcloud` binary, and
+Connect your machine to the tailnet, install the `gcl` binary, and
 initialize against a control-plane node's tailnet IP or hostname:
 
 ```bash
-groupcloud init --gateway <cp-tailnet-ip> --identity ~/.ssh/id_ed25519
+gcl init --gateway <cp-tailnet-ip> --identity ~/.ssh/id_ed25519
 ```
 
-`groupcloud init` verifies your SSH key against `groupcloud@<cp>`, writes
+`gcl init` verifies your SSH key against `groupcloud@<cp>`, writes
 `~/.config/groupcloud/config.json`, and generates
 `~/.config/groupcloud/kubeconfig` with your personal namespace
 (`gc-<username>`) set as default.
@@ -23,26 +23,26 @@ groupcloud init --gateway <cp-tailnet-ip> --identity ~/.ssh/id_ed25519
 Verify connectivity and inspect cluster status:
 
 ```bash
-groupcloud status
-groupcloud --json status | jq .
+gcl status
+gcl --json status | jq .
 ```
 
-Every `groupcloud` command accepts `--json` for scripting.
+Every `gcl` command accepts `--json` for scripting.
 
 ## Kubernetes jobs and services
 
 groupcloud never exposes the Kubernetes API server to the public internet.
-`groupcloud proxy` opens a multiplexed SSH tunnel to the control-plane gateway
+`gcl proxy` opens a multiplexed SSH tunnel to the control-plane gateway
 and serves the API locally on `http://127.0.0.1:16443` so unmodified `kubectl`
 and `helm` work directly.
 
 ### Start the local proxy
 
-Run `groupcloud proxy` in a dedicated terminal or background session, then
+Run `gcl proxy` in a dedicated terminal or background session, then
 point `kubectl` and `helm` at the generated kubeconfig:
 
 ```bash
-groupcloud proxy
+gcl proxy
 ```
 
 ```bash
@@ -53,7 +53,7 @@ kubectl get pods
 Regenerate the kubeconfig or bind a different local address with:
 
 ```bash
-groupcloud kubeconfig --proxy-addr 127.0.0.1:16443 \
+gcl kubeconfig --proxy-addr 127.0.0.1:16443 \
   --output ~/.config/groupcloud/kubeconfig
 ```
 
@@ -156,15 +156,15 @@ Check out a lease (default 7 days, maximum 30 days) targeting any box, your
 own hardware, a region, a site, or a specific node:
 
 ```bash
-groupcloud lease create
-groupcloud lease create --days 3
-groupcloud lease create --own --days 7
-groupcloud lease create --region us --days 5
-groupcloud lease create --site hetzner-fsn1 --days 2
-groupcloud lease create --node worker-gpu-01 --days 1
+gcl lease create
+gcl lease create --days 3
+gcl lease create --own --days 7
+gcl lease create --region us --days 5
+gcl lease create --site hetzner-fsn1 --days 2
+gcl lease create --node worker-gpu-01 --days 1
 ```
 
-`groupcloud lease create` prints the lease name, node tailnet IP, UID,
+`gcl lease create` prints the lease name, node tailnet IP, UID,
 expiration timestamp, and `ssh` command. Once `groupcloud-agent` applies the
 lease (a few seconds), connect directly over WireGuard with plain `ssh` and
 `scp`:
@@ -177,10 +177,10 @@ scp ./dataset.tar.gz bob@100.64.0.12:~/
 ### Monitor, renew, and release
 
 ```bash
-groupcloud lease list
-groupcloud --json lease list | jq '.[] | {lease_name, node_name, phase, expires_at}'
-groupcloud lease renew <lease-name> --days 7
-groupcloud lease release <lease-name>
+gcl lease list
+gcl --json lease list | jq '.[] | {lease_name, node_name, phase, expires_at}'
+gcl lease renew <lease-name> --days 7
+gcl lease release <lease-name>
 ```
 
 ### Expiration and teardown
@@ -202,19 +202,21 @@ inbound ports required).
 
 ### Join a worker
 
-Generate a single-use, short-lived cloud-init script and declare the node's
-failure-domain `site` (use `--site home` for home machines):
+Generate a single-use, short-lived cloud-init zipfile bundle (defaults to
+`--site datacenter`; use `--site home` for home machines, or pass `--raw` to
+print `cloud-init.sh` directly to stdout):
 
 ```bash
-groupcloud node join --site hetzner-fsn1 --region eu --name eu-box-01 --raw \
-  > join.sh
+gcl node init --site ovh-gra --region eu --name eu-box-01
+# Or print the raw script directly (`node join` is also accepted as an alias):
+gcl node init --site hetzner-fsn1 --region eu --name eu-box-01 --raw > cloud-init.sh
 ```
 
-- **Cloud or dedicated server:** Paste `join.sh` into the provider's
-  cloud-init User Data field on a fresh Debian 12 or Ubuntu 22.04/24.04 LTS
-  install.
-- **Home machine:** Copy `join.sh` to the fresh OS install and run
-  `sudo bash join.sh`.
+- **Cloud or dedicated server:** Unzip the bundle and paste `cloud-init.sh`
+  into the provider's cloud-init User Data field on a fresh Debian 12 or
+  Ubuntu 22.04/24.04/26.04 LTS install.
+- **Home machine:** Copy `cloud-init.sh` to the fresh OS install and run
+  `sudo bash cloud-init.sh`.
 
 The script removes vendor SSH keys and default accounts, disables SSH, enables
 `unattended-upgrades` and a tailnet-only `nftables` firewall, joins the
@@ -226,8 +228,8 @@ labels automatically.
 ### Monitor and retire nodes
 
 ```bash
-groupcloud node list
-groupcloud node retire eu-box-01
+gcl node list
+gcl node retire eu-box-01
 ```
 
 Retiring a node releases its active leases, cordons and drains non-DaemonSet

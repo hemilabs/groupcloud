@@ -1,7 +1,8 @@
 ---
-# Single source of truth for pinned cluster and maintenance component versions
-# and routine etcd snapshot defaults.
-control_plane_k3s_version: "v1.31.4+k3s1"
-control_plane_kured_version: "1.16.0"
+# Cluster component channel defaults and routine etcd snapshot settings.
+# Leave version strings empty (or "latest") to float upward on upstream stable
+# releases and capture bugfixes automatically; set explicitly only to override.
+control_plane_k3s_version: ""
+control_plane_kured_version: "latest"
 control_plane_etcd_snapshot_cron: "0 */6 * * *"
 control_plane_etcd_snapshot_retention: 14

@@ -61,7 +61,7 @@ Follow this discipline for every non-trivial change:
 
 ## Language and repository conventions
 
-- **Rust:** Core binaries (`groupcloud`, `groupcloudd`, `groupcloud-agent`)
+- **Rust:** Core binaries (`gcl`, `groupcloudd`, `groupcloud-agent`)
   and shared libraries (`groupcloud-types`, `groupcloud-tailnet`).
 - **Python 3:** Developer and CI orchestration and test scripts (for example,
   the KVM + Headscale E2E harness).

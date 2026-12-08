@@ -97,7 +97,7 @@ pub enum HealthSeverity {
     Critical,
 }
 
-/// Single diagnostic finding produced by `groupcloud doctor`.
+/// Single diagnostic finding produced by `gcl doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HealthFinding {
     pub severity: HealthSeverity,
@@ -105,7 +105,7 @@ pub struct HealthFinding {
     pub message: String,
 }
 
-/// Aggregated cluster health digest returned by `groupcloud doctor`.
+/// Aggregated cluster health digest returned by `gcl doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClusterHealthReport {
     pub healthy: bool,

@@ -724,6 +724,7 @@ dependencies = [
  "anyhow",
  "clap",
  "futures",
+ "groupcloud-tailnet",
  "groupcloud-types",
  "serde",
  "serde_json",
