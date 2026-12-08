@@ -1,6 +1,6 @@
 use groupcloud::cluster::{
     parse_configure_result, parse_ssh_target, render_cp_prep_script, run_cluster_init,
-    ClusterInitOptions, PendingClusterState, DEFAULT_RELEASE_BASE_URL,
+    validate_single_line, ClusterInitOptions, PendingClusterState, DEFAULT_RELEASE_BASE_URL,
 };
 use groupcloud::config::CliConfig;
 use groupcloud::proxy::{run_local_proxy_over_io, DuplexIo};
@@ -253,4 +253,9 @@ fn cluster_helpers_validate_targets_templates_and_configure_output() {
         ("100.64.0.10".to_string(), "cp-1".to_string())
     );
     assert!(parse_configure_result("no marker here").is_err());
+
+    assert!(validate_single_line("cluster_name", "bob-cloud").is_ok());
+    assert!(validate_single_line("cluster_name", "bad\nINJECTED=1").is_err());
+    assert!(validate_single_line("cluster_name", "bad\rvalue").is_err());
+    assert!(validate_single_line("cluster_name", "bad\0value").is_err());
 }

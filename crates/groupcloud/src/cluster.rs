@@ -201,6 +201,14 @@ fn check_shell_safe(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rejects newlines, carriage returns, and NUL bytes in fields written to env/config files.
+pub fn validate_single_line(field: &str, value: &str) -> Result<()> {
+    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+        bail!("field '{field}' must be a single line without control characters");
+    }
+    Ok(())
+}
+
 /// Renders the secret-free Stage-1 cloud-init prep script.
 pub fn render_cp_prep_script(release_base_url: &str) -> Result<String> {
     check_shell_safe("release_base_url", release_base_url)?;
@@ -330,6 +338,10 @@ pub fn run_cluster_init(opts: &ClusterInitOptions) -> Result<ClusterInitSummary>
         None if interactive => prompt_line("Cluster name", Some(DEFAULT_CLUSTER_NAME))?,
         None => DEFAULT_CLUSTER_NAME.to_string(),
     };
+    if cluster_name.trim().is_empty() {
+        bail!("cluster name cannot be empty");
+    }
+    validate_single_line("cluster_name", &cluster_name)?;
     let site = match &opts.site {
         Some(v) => v.clone(),
         None if interactive => prompt_line(
@@ -885,6 +897,22 @@ pub async fn run_cluster_finish(opts: &ClusterFinishOptions) -> Result<ClusterFi
                 api_key: headscale_api_key.clone(),
                 user: headscale_user.clone(),
             })?;
+            if !unmanaged_tailnet {
+                let member_id = if bootstrap_admin_email.is_empty() {
+                    headscale_user.clone()
+                } else {
+                    bootstrap_admin_email.clone()
+                };
+                let policy = TailnetPolicy::build(&PolicyInput {
+                    member_identities: vec![member_id.clone()],
+                    admin_identities: vec![member_id],
+                    tag_owners: vec![headscale_user.clone()],
+                })?;
+                provider
+                    .apply_acl_policy(&policy)
+                    .await
+                    .context("applying initial Headscale ACL defining tag:groupcloud-cp")?;
+            }
             let minted = provider
                 .mint_node_auth_key(
                     NodeRole::ControlPlane,
@@ -894,6 +922,32 @@ pub async fn run_cluster_finish(opts: &ClusterFinishOptions) -> Result<ClusterFi
                 .await
                 .context("minting tag:groupcloud-cp Headscale preauth key")?;
             tailnet_auth_key = minted.key;
+        }
+
+        for (field, val) in [
+            ("cluster_name", cluster_name.as_str()),
+            ("bootstrap_ssh_user", ssh_user.as_str()),
+            ("bootstrap_admin_email", bootstrap_admin_email.as_str()),
+            ("k3s_install_url", k3s_install_url.as_str()),
+            ("k3s_version", k3s_version.as_str()),
+            ("release_base_url", release_base_url.as_str()),
+            ("tailnet_provider", tailnet_provider.as_str()),
+            ("tailnet_auth_key", tailnet_auth_key.as_str()),
+            ("tailnet_login_server", tailnet_login_server.as_str()),
+            ("tailscale_tailnet", tailscale_tailnet.as_str()),
+            ("tailscale_client_id", tailscale_client_id.as_str()),
+            ("tailscale_client_secret", tailscale_client_secret.as_str()),
+            ("headscale_api_base", headscale_api_base.as_str()),
+            ("headscale_api_key", headscale_api_key.as_str()),
+            ("headscale_user", headscale_user.as_str()),
+        ] {
+            validate_single_line(field, val)?;
+        }
+        for addr in &opts.extra_ssh_listen {
+            validate_single_line("extra_ssh_listen", addr)?;
+        }
+        for rule in &opts.extra_nft_rules {
+            validate_single_line("extra_nft_rule", rule)?;
         }
 
         let configure_payload = FinishConfigurePayload {

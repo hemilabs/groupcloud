@@ -494,7 +494,7 @@ exec /usr/sbin/sshd -D -e
         assert denied.returncode != 0 and "forbidden" in denied.stderr.lower(), denied.stderr
         log("RBAC verified: non-admin bob rejected from member add.")
 
-        # 6. Start `groupcloud proxy` for bob and test unmodified `kubectl` + Pod Security baseline.
+        # 6. Start `gcl proxy` for bob and test unmodified `kubectl` + Pod Security baseline.
         bob_proxy_port = find_free_port()
         bob_kc = tmp / "bob.kubeconfig"
         run_cmd(
