@@ -437,10 +437,11 @@ impl GroupcloudService {
             ));
         }
         let mut normalized_keys = Vec::new();
+        let mut seen_keys = HashSet::new();
         for raw in &ssh_public_keys {
             let norm = validate_ssh_public_key(raw)
                 .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
-            if !normalized_keys.contains(&norm) {
+            if seen_keys.insert(norm.clone()) {
                 normalized_keys.push(norm);
             }
         }

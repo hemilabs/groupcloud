@@ -958,3 +958,87 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
     assert!(sync.target_agent_url.is_some());
     assert!(sync.target_agent_sha256.is_some());
 }
+
+fn make_ed25519_key_u32(seed: u32, comment: &str) -> String {
+    let mut wire = Vec::new();
+    let alg = b"ssh-ed25519";
+    wire.extend_from_slice(&u32::try_from(alg.len()).expect("len").to_be_bytes());
+    wire.extend_from_slice(alg);
+    let mut key = [0u8; 32];
+    key[..4].copy_from_slice(&seed.to_be_bytes());
+    wire.extend_from_slice(&u32::try_from(key.len()).expect("len").to_be_bytes());
+    wire.extend_from_slice(&key);
+    format!(
+        "ssh-ed25519 {} {comment}",
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    )
+}
+
+#[tokio::test]
+async fn member_add_deduplicates_ssh_keys_preserving_order() {
+    let (svc, store, _tailnet, _tmp) = setup_service();
+
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("bootstrap admin");
+
+    let k10 = make_ed25519_key_u32(10, "first@laptop");
+    let k20 = make_ed25519_key_u32(20, "second@laptop");
+    let k10_dup = make_ed25519_key_u32(10, "different-comment@desktop");
+    let k30 = make_ed25519_key_u32(30, "third@laptop");
+
+    let resp = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberAdd {
+                username: "bob".to_string(),
+                ssh_public_keys: vec![k10.clone(), k20.clone(), k10_dup, k30.clone(), k20.clone()],
+                admin: false,
+                tailnet_email: None,
+                quota: None,
+            },
+        )
+        .await;
+    let GatewayResponse::Member(summary) = resp else {
+        panic!("expected Member response, got {resp:?}");
+    };
+    assert_eq!(summary.key_count, 3);
+
+    let stored = store
+        .get_member("bob")
+        .await
+        .expect("get member")
+        .expect("bob exists");
+    let expected: Vec<String> = [k10, k20, k30]
+        .iter()
+        .map(|k| {
+            let mut parts = k.split_whitespace();
+            format!("{} {}", parts.next().unwrap(), parts.next().unwrap())
+        })
+        .collect();
+    assert_eq!(stored.spec.ssh_public_keys, expected);
+
+    // Large distinct key set deduplicates in O(n) without capping key count.
+    let mut many_keys: Vec<String> = (0u32..2_000)
+        .map(|i| make_ed25519_key_u32(100 + i, "bulk@host"))
+        .collect();
+    many_keys.push(make_ed25519_key_u32(100, "dup-first@host"));
+    many_keys.push(make_ed25519_key_u32(2_099, "dup-last@host"));
+
+    let resp = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberAdd {
+                username: "carol".to_string(),
+                ssh_public_keys: many_keys,
+                admin: false,
+                tailnet_email: None,
+                quota: None,
+            },
+        )
+        .await;
+    let GatewayResponse::Member(carol) = resp else {
+        panic!("expected Member response, got {resp:?}");
+    };
+    assert_eq!(carol.key_count, 2_000);
+}
