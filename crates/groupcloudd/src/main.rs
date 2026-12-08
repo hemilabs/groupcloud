@@ -92,7 +92,12 @@ struct ServeArgs {
         default_value = "https://127.0.0.1:6443"
     )]
     k3s_url: String,
-    #[arg(long, env = "GROUPCLOUD_K3S_TOKEN", default_value = "")]
+    #[arg(
+        long,
+        env = "GROUPCLOUD_K3S_TOKEN",
+        default_value = "",
+        allow_hyphen_values = true
+    )]
     k3s_token: String,
     #[arg(long, env = "GROUPCLOUD_K3S_TOKEN_FILE")]
     k3s_token_file: Option<PathBuf>,
@@ -119,15 +124,23 @@ struct ServeArgs {
     unmanaged_tailnet: bool,
     #[arg(long, env = "GROUPCLOUD_TAILSCALE_TAILNET")]
     tailscale_tailnet: Option<String>,
-    #[arg(long, env = "GROUPCLOUD_TAILSCALE_CLIENT_ID")]
+    #[arg(
+        long,
+        env = "GROUPCLOUD_TAILSCALE_CLIENT_ID",
+        allow_hyphen_values = true
+    )]
     tailscale_client_id: Option<String>,
-    #[arg(long, env = "GROUPCLOUD_TAILSCALE_CLIENT_SECRET")]
+    #[arg(
+        long,
+        env = "GROUPCLOUD_TAILSCALE_CLIENT_SECRET",
+        allow_hyphen_values = true
+    )]
     tailscale_client_secret: Option<String>,
     #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_BASE")]
     headscale_api_base: Option<String>,
     #[arg(long, env = "GROUPCLOUD_HEADSCALE_LOGIN_SERVER")]
     headscale_login_server: Option<String>,
-    #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_KEY")]
+    #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_KEY", allow_hyphen_values = true)]
     headscale_api_key: Option<String>,
     #[arg(long, env = "GROUPCLOUD_HEADSCALE_USER", default_value = "groupcloud")]
     headscale_user: String,
@@ -145,7 +158,7 @@ struct ServeArgs {
     cp_site: String,
     #[arg(long, env = "GROUPCLOUD_CP_TAILNET_IP")]
     cp_tailnet_ip: Option<String>,
-    #[arg(long, env = "GROUPCLOUD_CP_AGENT_TOKEN")]
+    #[arg(long, env = "GROUPCLOUD_CP_AGENT_TOKEN", allow_hyphen_values = true)]
     cp_agent_token: Option<String>,
     #[arg(long, env = "GROUPCLOUD_RECONCILE_INTERVAL_SECS", default_value_t = 10)]
     reconcile_interval_secs: u64,
@@ -500,5 +513,38 @@ users:
             err.to_string().contains("insecure-skip-tls-verify"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn serve_leading_hyphen_secret_flags_parse() {
+        let hs_key = "-9GfZ81o2g.vai5h77w08V3oEqD6FIreg7Rr-c5Ft7w3I2igGCPMME";
+        let cli = Cli::try_parse_from([
+            "groupcloudd",
+            "serve",
+            "--enroll-url",
+            "http://100.64.0.1:8080",
+            "--k3s-token",
+            "-k3s-token",
+            "--tailscale-client-id",
+            "-client-id",
+            "--tailscale-client-secret",
+            "-client-secret",
+            "--headscale-api-key",
+            hs_key,
+            "--cp-agent-token",
+            "-agent-token",
+        ])
+        .expect("leading-hyphen secret flags should parse");
+        let Command::Serve(args) = cli.command else {
+            panic!("expected Command::Serve");
+        };
+        assert_eq!(args.k3s_token, "-k3s-token");
+        assert_eq!(args.tailscale_client_id.as_deref(), Some("-client-id"));
+        assert_eq!(
+            args.tailscale_client_secret.as_deref(),
+            Some("-client-secret")
+        );
+        assert_eq!(args.headscale_api_key.as_deref(), Some(hs_key));
+        assert_eq!(args.cp_agent_token.as_deref(), Some("-agent-token"));
     }
 }

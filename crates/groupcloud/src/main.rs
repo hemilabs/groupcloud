@@ -55,7 +55,7 @@ enum Command {
         port: u16,
         #[arg(long)]
         identity: Option<PathBuf>,
-        #[arg(long = "ssh-arg")]
+        #[arg(long = "ssh-arg", allow_hyphen_values = true)]
         ssh_args: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:16443")]
         proxy_addr: String,
@@ -192,7 +192,7 @@ struct ClusterFinishArgs {
     #[arg(long, short = 'p', default_value_t = 22)]
     port: u16,
     /// Extra `ssh` command-line arguments (repeatable).
-    #[arg(long = "ssh-arg")]
+    #[arg(long = "ssh-arg", allow_hyphen_values = true)]
     ssh_args: Vec<String>,
     /// Path to pending cluster state written by `gcl clu init`.
     #[arg(long)]
@@ -228,22 +228,34 @@ struct ClusterFinishArgs {
     #[arg(long, default_value_t = false)]
     unmanaged_tailnet: bool,
     /// Pre-auth key for tailnet enrollment (optional in managed mode; auto-minted via OAuth).
-    #[arg(long, env = "GROUPCLOUD_TAILSCALE_AUTH_KEY")]
+    #[arg(
+        long,
+        env = "GROUPCLOUD_TAILSCALE_AUTH_KEY",
+        allow_hyphen_values = true
+    )]
     tailnet_auth_key: Option<String>,
     /// Optional custom tailnet login server URL (e.g. Headscale URL).
     #[arg(long, env = "GROUPCLOUD_TAILNET_LOGIN_SERVER")]
     tailnet_login_server: Option<String>,
     /// Tailscale OAuth client ID (scopes: `auth_keys`, `devices:core`, `policy_file`).
-    #[arg(long, env = "GROUPCLOUD_TAILSCALE_CLIENT_ID")]
+    #[arg(
+        long,
+        env = "GROUPCLOUD_TAILSCALE_CLIENT_ID",
+        allow_hyphen_values = true
+    )]
     tailscale_client_id: Option<String>,
     /// Tailscale OAuth client secret.
-    #[arg(long, env = "GROUPCLOUD_TAILSCALE_CLIENT_SECRET")]
+    #[arg(
+        long,
+        env = "GROUPCLOUD_TAILSCALE_CLIENT_SECRET",
+        allow_hyphen_values = true
+    )]
     tailscale_client_secret: Option<String>,
     /// Headscale API base URL.
     #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_BASE")]
     headscale_api_base: Option<String>,
     /// Headscale API key.
-    #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_KEY")]
+    #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_KEY", allow_hyphen_values = true)]
     headscale_api_key: Option<String>,
     /// Headscale user name.
     #[arg(long, env = "GROUPCLOUD_HEADSCALE_USER")]
@@ -1019,5 +1031,59 @@ mod tests {
                 action: NodeCmd::Init { raw: true, .. }
             }
         ));
+    }
+
+    #[test]
+    fn leading_hyphen_secrets_and_ssh_args_parse() {
+        let hs_key = "-9GfZ81o2g.vai5h77w08V3oEqD6FIreg7Rr-c5Ft7w3I2igGCPMME";
+        let finish = Cli::try_parse_from([
+            "gcl",
+            "clu",
+            "finish",
+            "ubuntu@127.0.0.1",
+            "--tailnet-auth-key",
+            "-tskey-auth-123",
+            "--tailscale-client-id",
+            "-client-id",
+            "--tailscale-client-secret",
+            "-client-secret",
+            "--headscale-api-key",
+            hs_key,
+            "--ssh-arg",
+            "-o",
+            "--ssh-arg",
+            "StrictHostKeyChecking=no",
+        ])
+        .expect("leading-hyphen secret and ssh-arg values should parse");
+        let Command::Cluster {
+            action: ClusterCmd::Finish(args),
+        } = finish.command
+        else {
+            panic!("expected ClusterCmd::Finish");
+        };
+        assert_eq!(args.tailnet_auth_key.as_deref(), Some("-tskey-auth-123"));
+        assert_eq!(args.tailscale_client_id.as_deref(), Some("-client-id"));
+        assert_eq!(
+            args.tailscale_client_secret.as_deref(),
+            Some("-client-secret")
+        );
+        assert_eq!(args.headscale_api_key.as_deref(), Some(hs_key));
+        assert_eq!(args.ssh_args, vec!["-o", "StrictHostKeyChecking=no"]);
+
+        let init = Cli::try_parse_from([
+            "gcl",
+            "init",
+            "--gateway",
+            "100.64.0.1",
+            "--ssh-arg",
+            "-o",
+            "--ssh-arg",
+            "BatchMode=yes",
+        ])
+        .expect("gcl init --ssh-arg with leading hyphen should parse");
+        let Command::Init { ssh_args, .. } = init.command else {
+            panic!("expected Command::Init");
+        };
+        assert_eq!(ssh_args, vec!["-o", "BatchMode=yes"]);
     }
 }
