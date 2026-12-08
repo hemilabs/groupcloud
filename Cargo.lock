@@ -806,6 +806,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "reqwest",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_yaml",

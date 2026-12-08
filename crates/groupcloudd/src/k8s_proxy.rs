@@ -7,7 +7,8 @@ use axum::http::{header, HeaderName, HeaderValue, Request, Response, StatusCode}
 use base64::Engine;
 use futures::TryStreamExt;
 use groupcloud_types::Member;
-use serde::Deserialize;
+use kube::config::Kubeconfig;
+use secrecy::ExposeSecret;
 
 use crate::service::GroupcloudService;
 
@@ -65,56 +66,83 @@ impl K8sImpersonationProxy {
     /// Builds an authenticated `K8sImpersonationProxy` directly from a standard kubeconfig YAML
     /// file (such as `/etc/rancher/k3s/k3s.yaml`).
     pub fn from_kubeconfig_path(path: &Path) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct KubeCfg {
-            clusters: Vec<NamedCluster>,
-            users: Vec<NamedUser>,
-        }
-        #[derive(Deserialize)]
-        struct NamedCluster {
-            cluster: ClusterCfg,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "kebab-case")]
-        struct ClusterCfg {
-            server: String,
-            certificate_authority_data: Option<String>,
-            certificate_authority: Option<String>,
-            #[serde(default)]
-            insecure_skip_tls_verify: bool,
-        }
-        #[derive(Deserialize)]
-        struct NamedUser {
-            user: UserCfg,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "kebab-case")]
-        struct UserCfg {
-            token: Option<String>,
-            client_certificate_data: Option<String>,
-            client_key_data: Option<String>,
-            client_certificate: Option<String>,
-            client_key: Option<String>,
-        }
-
-        let raw = std::fs::read_to_string(path)
+        let cfg = Kubeconfig::read_from(path)
             .with_context(|| format!("reading kubeconfig {}", path.display()))?;
-        let cfg: KubeCfg = serde_yaml::from_str(&raw).context("parsing kubeconfig YAML")?;
-        let cluster = &cfg
-            .clusters
-            .first()
-            .context("kubeconfig contains no clusters")?
-            .cluster;
-        let user = &cfg
-            .users
-            .first()
-            .context("kubeconfig contains no users")?
-            .user;
 
-        if cluster.insecure_skip_tls_verify {
+        let current_context_name = cfg
+            .current_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("kubeconfig {} has no current-context", path.display()))?;
+
+        let ctx = cfg
+            .contexts
+            .iter()
+            .find(|c| c.name == current_context_name)
+            .and_then(|c| c.context.as_ref())
+            .with_context(|| {
+                format!(
+                    "kubeconfig {} current-context '{current_context_name}' not found",
+                    path.display()
+                )
+            })?;
+
+        let cluster = cfg
+            .clusters
+            .iter()
+            .find(|c| c.name == ctx.cluster)
+            .and_then(|c| c.cluster.as_ref())
+            .with_context(|| {
+                format!(
+                    "kubeconfig {} cluster '{}' referenced by context '{current_context_name}' not found",
+                    path.display(),
+                    ctx.cluster
+                )
+            })?;
+
+        let user_name = ctx
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .with_context(|| {
+                format!(
+                    "kubeconfig {} context '{current_context_name}' does not specify a user",
+                    path.display()
+                )
+            })?;
+
+        let user = cfg
+            .auth_infos
+            .iter()
+            .find(|u| u.name == user_name)
+            .and_then(|u| u.auth_info.as_ref())
+            .with_context(|| {
+                format!(
+                    "kubeconfig {} user '{user_name}' referenced by context '{current_context_name}' not found",
+                    path.display()
+                )
+            })?;
+
+        let server = cluster
+            .server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .with_context(|| {
+                format!(
+                    "kubeconfig {} cluster '{}' has no server URL",
+                    path.display(),
+                    ctx.cluster
+                )
+            })?;
+
+        if cluster.insecure_skip_tls_verify.unwrap_or(false) {
             anyhow::bail!(
-                "kubeconfig {} sets insecure-skip-tls-verify: true, which is not permitted",
-                path.display()
+                "kubeconfig {} cluster '{}' sets insecure-skip-tls-verify: true, which is not permitted",
+                path.display(),
+                ctx.cluster
             );
         }
 
@@ -147,7 +175,7 @@ impl K8sImpersonationProxy {
         let key_pem = if let Some(ref b64) = user.client_key_data {
             Some(
                 base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
+                    .decode(b64.expose_secret().trim())
                     .context("decoding client-key-data")?,
             )
         } else if let Some(ref p) = user.client_key {
@@ -167,11 +195,8 @@ impl K8sImpersonationProxy {
         let http = builder
             .build()
             .context("building upstream k8s HTTP client")?;
-        Ok(Self::from_parts(
-            cluster.server.clone(),
-            user.token.clone(),
-            http,
-        ))
+        let bearer_token = user.token.as_ref().map(|t| t.expose_secret().to_string());
+        Ok(Self::from_parts(server, bearer_token, http))
     }
 
     /// Proxies an HTTP request to the upstream Kubernetes API server impersonating `member`.
@@ -286,6 +311,34 @@ fn plain_error(status: StatusCode, msg: &str) -> Response<Body> {
 mod tests {
     use super::*;
 
+    fn generate_self_signed_pem(dir: &Path, prefix: &str) -> (String, String) {
+        let cert_path = dir.join(format!("{prefix}.crt"));
+        let key_path = dir.join(format!("{prefix}.key"));
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+            ])
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .args(["-days", "1", "-subj", "/CN=groupcloud-test"])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("invoke openssl to generate test cert");
+        assert!(status.success(), "openssl cert generation failed");
+        (
+            std::fs::read_to_string(&cert_path).expect("read cert"),
+            std::fs::read_to_string(&key_path).expect("read key"),
+        )
+    }
+
     #[test]
     fn from_kubeconfig_path_rejects_insecure_skip_tls_verify() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -294,6 +347,12 @@ mod tests {
             &path,
             r"apiVersion: v1
 kind: Config
+current-context: default
+contexts:
+- name: default
+  context:
+    cluster: default
+    user: default
 clusters:
 - name: default
   cluster:
@@ -324,6 +383,12 @@ users:
             &path,
             r"apiVersion: v1
 kind: Config
+current-context: default
+contexts:
+- name: default
+  context:
+    cluster: default
+    user: default
 clusters:
 - name: default
   cluster:
@@ -339,5 +404,167 @@ users:
         let proxy = K8sImpersonationProxy::from_kubeconfig_path(&path)
             .expect("standard kubeconfig should load");
         assert_eq!(proxy.upstream_base, "https://127.0.0.1:6443");
+        assert_eq!(proxy.bearer_token.as_deref(), Some("test-token"));
+    }
+
+    #[test]
+    fn from_kubeconfig_path_rejects_insecure_non_first_current_context() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kubeconfig.yaml");
+        std::fs::write(
+            &path,
+            r"apiVersion: v1
+kind: Config
+current-context: ctx-b
+contexts:
+- name: ctx-a
+  context:
+    cluster: cluster-a
+    user: user-a
+- name: ctx-b
+  context:
+    cluster: cluster-b
+    user: user-b
+clusters:
+- name: cluster-a
+  cluster:
+    server: https://10.0.0.1:6443
+- name: cluster-b
+  cluster:
+    server: https://10.0.0.2:6443
+    insecure-skip-tls-verify: true
+users:
+- name: user-a
+  user:
+    token: token-a
+- name: user-b
+  user:
+    token: token-b
+",
+        )
+        .expect("write kubeconfig");
+
+        let Err(err) = K8sImpersonationProxy::from_kubeconfig_path(&path) else {
+            panic!("expected insecure non-first current-context to be rejected");
+        };
+        assert!(
+            err.to_string().contains("insecure-skip-tls-verify"),
+            "unexpected error message: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("cluster-b"),
+            "error should name resolved cluster: {err:#}"
+        );
+    }
+
+    #[test]
+    fn from_kubeconfig_path_selects_verified_non_first_current_context() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kubeconfig.yaml");
+        std::fs::write(
+            &path,
+            r"apiVersion: v1
+kind: Config
+current-context: ctx-b
+contexts:
+- name: ctx-a
+  context:
+    cluster: cluster-a
+    user: user-a
+- name: ctx-b
+  context:
+    cluster: cluster-b
+    user: user-b
+clusters:
+- name: cluster-a
+  cluster:
+    server: https://10.0.0.1:6443
+    insecure-skip-tls-verify: true
+- name: cluster-b
+  cluster:
+    server: https://10.0.0.2:6443
+users:
+- name: user-a
+  user:
+    token: token-a
+- name: user-b
+  user:
+    token: token-b
+",
+        )
+        .expect("write kubeconfig");
+
+        let proxy = K8sImpersonationProxy::from_kubeconfig_path(&path)
+            .expect("verified current-context should load even when another cluster is insecure");
+        assert_eq!(proxy.upstream_base, "https://10.0.0.2:6443");
+        assert_eq!(proxy.bearer_token.as_deref(), Some("token-b"));
+    }
+
+    #[test]
+    fn from_kubeconfig_path_requires_current_context() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kubeconfig.yaml");
+        std::fs::write(
+            &path,
+            r"apiVersion: v1
+kind: Config
+clusters:
+- name: default
+  cluster:
+    server: https://127.0.0.1:6443
+users:
+- name: default
+  user:
+    token: test-token
+",
+        )
+        .expect("write kubeconfig");
+
+        let Err(err) = K8sImpersonationProxy::from_kubeconfig_path(&path) else {
+            panic!("expected kubeconfig without current-context to be rejected");
+        };
+        assert!(
+            err.to_string().contains("current-context"),
+            "unexpected error message: {err:#}"
+        );
+    }
+
+    #[test]
+    fn from_kubeconfig_path_resolves_relative_tls_paths_against_kubeconfig_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = dir.path().join("etc").join("groupcloud");
+        std::fs::create_dir_all(&cfg_dir).expect("create nested dir");
+        let _ = generate_self_signed_pem(&cfg_dir, "ca");
+        let _ = generate_self_signed_pem(&cfg_dir, "client");
+
+        let path = cfg_dir.join("kubeconfig.yaml");
+        std::fs::write(
+            &path,
+            r"apiVersion: v1
+kind: Config
+current-context: default
+contexts:
+- name: default
+  context:
+    cluster: default
+    user: default
+clusters:
+- name: default
+  cluster:
+    server: https://127.0.0.1:6443
+    certificate-authority: ca.crt
+users:
+- name: default
+  user:
+    client-certificate: client.crt
+    client-key: client.key
+",
+        )
+        .expect("write kubeconfig");
+
+        let proxy = K8sImpersonationProxy::from_kubeconfig_path(&path)
+            .expect("relative TLS paths should resolve against kubeconfig directory");
+        assert_eq!(proxy.upstream_base, "https://127.0.0.1:6443");
+        assert!(proxy.bearer_token.is_none());
     }
 }
