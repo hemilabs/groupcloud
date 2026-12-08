@@ -385,3 +385,80 @@ ansible-playbook -i inventory.yml playbooks/bootstrap-control-plane.yml
 # Sequential rolling binary upgrade
 ansible-playbook -i inventory.yml playbooks/upgrade-control-plane.yml
 ```
+
+---
+
+## 6. Linux/Docker Admin Mental Model & Day-2 Operations
+
+If you come from managing Linux servers and Docker rather than Kubernetes,
+think of a groupcloud cluster as one **distributed Linux machine** whose kernel
+is the Kubernetes API server + scheduler and whose processes are containers
+spread across contributed nodes:
+
+| Single Linux Server | groupcloud / Kubernetes Equivalent |
+|---|---|
+| Host CPU / RAM / disks | Pooled `k3s` workers + CP nodes (local scratch + future Garage/JuiceFS pool) |
+| Linux user + `/home/<user>` + cgroups | Member namespace `gc-<user>` + RBAC + Pod Security `baseline` + `ResourceQuota` |
+| `systemd` service (stateless daemon) | `Deployment` (keeps N replicas alive, rolling restarts) |
+| `systemd` service with local state | `StatefulSet` (stable hostname + persistent volume per replica) |
+| `systemd` service on every box | `DaemonSet` (1 instance per node) |
+| `cron` / one-off batch script | `CronJob` / `Job` |
+| `.deb` package (`apt`) | **Helm chart** (versioned bundle of manifests + `values.yaml`) |
+| Automated DBA/ops daemon | **Kubernetes Operator** (controller + Custom Resources, e.g., CloudNativePG) |
+| `dpkg -l` | `helm list -A` + `kubectl get deployments,statefulsets,daemonsets,cronjobs -A` |
+| `/etc/hosts` + local TCP ports | Cluster DNS (`<service>.<namespace>.svc.cluster.local`) |
+
+### Inspecting what is installed on the cluster (`dpkg -l` / `ps aux` equivalent)
+
+```bash
+# Installed Helm "packages" across all namespaces (admin)
+helm list -A
+helm get values <release> -n <namespace>
+helm history <release> -n <namespace>
+
+# All running services, scheduled jobs, pods, and extended APIs (CRDs)
+kubectl get deployments,statefulsets,daemonsets,cronjobs -A
+kubectl get pods -A -o wide
+kubectl get crd
+```
+
+> **Operational habit:** Install shared/company-wide services via Helm (checked
+> into a small ops repo with pinned versions) rather than ad-hoc `kubectl apply`
+> so `helm list -A` stays a clean, trustworthy package inventory.
+
+### Running shared/company-wide services (e.g., PostgreSQL)
+
+Always place shared infrastructure in a **dedicated shared namespace** (such as
+`shared-db`), never inside an individual's `gc-<member>` namespace—revoking a
+member immediately tears down their personal namespace's workloads.
+
+For stateful databases like PostgreSQL:
+- Use an Operator such as **CloudNativePG** (`helm install cnpg cnpg/cloudnative-pg --namespace cnpg-system --create-namespace`), which handles primary/replica streaming replication, automatic failover, rolling minor upgrades, and continuous S3 WAL backups.
+- Schedule database instances on **node-local storage** (`local-path`) on stable
+  datacenter nodes (excluding home NAT machines via node affinity
+  `groupcloud.io/site NotIn ["home"]`), and archive WAL/backups to S3 rather
+  than running live database files over a WAN shared filesystem.
+- Pods connect over cluster DNS (`company-pg-rw.shared-db.svc.cluster.local:5432`);
+  laptops can reach it over `groupcloud proxy` with
+  `kubectl -n shared-db port-forward svc/company-pg-rw 5432:5432`.
+
+### Patching & upgrades by layer (low-toil single-admin routine)
+
+1. **Host OS security patches (automatic):** Both control-plane hosts and
+   workers run `unattended-upgrades` automatically.
+2. **groupcloud & cluster core:** Bump pinned versions in Ansible inventory and
+   re-run `ansible/playbooks/upgrade-control-plane.yml`; worker binaries roll
+   out via `groupcloud-agent` with SHA-256 verification and no SSH logins.
+3. **Helm-installed shared apps:**
+   ```bash
+   helm repo update
+   helm upgrade <release> <chart> --version <ver> -n <namespace> -f values.yaml
+   # Instant rollback if anything breaks:
+   helm rollback <release> -n <namespace>
+   ```
+4. **Spotting outdated charts/images (`apt list --upgradable` equivalent):**
+   Keep your cluster Helm `values.yaml` and manifests in Git with **Renovate**
+   enabled to open automated version-bump PRs, or run
+   [`nova`](https://github.com/FairwindsOps/nova) (`nova find --helm --containers`)
+   for an ad-hoc audit table.
+
