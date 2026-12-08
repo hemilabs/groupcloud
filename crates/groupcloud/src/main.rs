@@ -92,6 +92,18 @@ enum Command {
         #[command(subcommand)]
         action: LeaseCmd,
     },
+    /// Roll out target agent and/or k3s versions across active cluster nodes (admin).
+    Upgrade {
+        /// Target groupcloud-agent version to roll out.
+        #[arg(long)]
+        agent_version: Option<String>,
+        /// Target k3s version to roll out (e.g., `v1.32.1+k3s1`).
+        #[arg(long)]
+        k3s_version: Option<String>,
+        /// Limit rollout to specific node name(s); repeatable. Defaults to all active nodes.
+        #[arg(long = "node")]
+        nodes: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -419,6 +431,23 @@ async fn main() -> Result<()> {
             ),
             LeaseCmd::List { all } => (GatewayRequest::LeaseList { all: *all }, false),
         },
+        Command::Upgrade {
+            agent_version,
+            k3s_version,
+            nodes,
+        } => {
+            if agent_version.is_none() && k3s_version.is_none() {
+                bail!("specify at least one of --agent-version or --k3s-version");
+            }
+            (
+                GatewayRequest::ClusterUpgrade {
+                    target_agent_version: agent_version.clone(),
+                    target_k3s_version: k3s_version.clone(),
+                    nodes: nodes.clone(),
+                },
+                false,
+            )
+        }
         Command::Init { .. } | Command::Kubeconfig { .. } | Command::Proxy { .. } => {
             unreachable!()
         }

@@ -771,3 +771,190 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout() {
+    let (svc, store, _tailnet, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberAdd {
+                username: "bob".to_string(),
+                ssh_public_keys: vec![make_ed25519_key(2)],
+                admin: false,
+                tailnet_email: None,
+                quota: None,
+            },
+        )
+        .await;
+
+    // Enroll three workers: w1 (active), w2 (active), w3 (retired).
+    let mut tokens = std::collections::HashMap::new();
+    for (name, ip) in [
+        ("worker-1", "100.64.0.21"),
+        ("worker-2", "100.64.0.22"),
+        ("worker-3", "100.64.0.23"),
+    ] {
+        let GatewayResponse::JoinSnippet(s) = svc
+            .handle_gateway_rpc(
+                "alice",
+                GatewayRequest::NodeJoin {
+                    site: "dc".to_string(),
+                    region: None,
+                    node_name_hint: Some(name.to_string()),
+                    ttl_hours: Some(1),
+                },
+            )
+            .await
+        else {
+            panic!("expected JoinSnippet");
+        };
+        let enrolled = svc
+            .handle_enroll(EnrollRequest {
+                join_token: extract_join_token(&s.cloud_init_script),
+                hostname: name.to_string(),
+                arch: "x86_64".to_string(),
+                tailnet_ip: ip.to_string(),
+                tailnet_device_id: None,
+            })
+            .await
+            .expect("enroll");
+        svc.handle_agent_sync(
+            &enrolled.agent_token,
+            AgentSyncRequest {
+                node_name: name.to_string(),
+                agent_version: "0.1.0".to_string(),
+                k3s_version: Some("v1.31.4+k3s1".to_string()),
+                active_leases: vec![],
+                cleaned_leases: vec![],
+                reboot_required: false,
+            },
+        )
+        .await
+        .expect("sync");
+        tokens.insert(name.to_string(), enrolled.agent_token);
+    }
+
+    // Retire worker-3 so fleet rollout must skip it.
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::NodeRetire {
+                node_name: "worker-3".to_string(),
+            },
+        )
+        .await;
+
+    // 1. Non-admin bob MUST be forbidden from scheduling upgrades.
+    let denied = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: Some("0.2.0".to_string()),
+                target_k3s_version: None,
+                nodes: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(denied, GatewayResponse::Error(e) if e.code == "forbidden"));
+
+    // 2. Empty version payload MUST be rejected.
+    let empty_req = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: None,
+                target_k3s_version: None,
+                nodes: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(empty_req, GatewayResponse::Error(e) if e.code == "bad_request"));
+
+    // 3. Unknown or retired node in explicit subset MUST fail.
+    let missing_node = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: None,
+                target_k3s_version: Some("v1.32.0+k3s1".to_string()),
+                nodes: vec!["nonexistent".to_string()],
+            },
+        )
+        .await;
+    assert!(matches!(missing_node, GatewayResponse::Error(e) if e.code == "not_found"));
+
+    let retired_node = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: None,
+                target_k3s_version: Some("v1.32.0+k3s1".to_string()),
+                nodes: vec!["worker-3".to_string()],
+            },
+        )
+        .await;
+    assert!(matches!(retired_node, GatewayResponse::Error(e) if e.code == "bad_request"));
+
+    // 4. Subset upgrade schedules only worker-1.
+    let subset_resp = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: Some("0.2.0".to_string()),
+                target_k3s_version: None,
+                nodes: vec!["worker-1".to_string()],
+            },
+        )
+        .await;
+    assert!(matches!(subset_resp, GatewayResponse::Ok { ref message } if message.contains('1')));
+
+    let w1 = store.get_node("worker-1").await.expect("get").expect("w1");
+    let w2 = store.get_node("worker-2").await.expect("get").expect("w2");
+    assert_eq!(w1.spec.target_agent_version.as_deref(), Some("0.2.0"));
+    assert_eq!(w2.spec.target_agent_version, None);
+
+    // 5. Fleet-wide k3s upgrade schedules all 2 active non-retired nodes (skipping worker-3).
+    let fleet_resp = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version: None,
+                target_k3s_version: Some("v1.32.1+k3s1".to_string()),
+                nodes: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(fleet_resp, GatewayResponse::Ok { ref message } if message.contains('2')));
+
+    let w1 = store.get_node("worker-1").await.expect("get").expect("w1");
+    let w2 = store.get_node("worker-2").await.expect("get").expect("w2");
+    let w3 = store.get_node("worker-3").await.expect("get").expect("w3");
+    assert_eq!(w1.spec.target_agent_version.as_deref(), Some("0.2.0"));
+    assert_eq!(w1.spec.target_k3s_version.as_deref(), Some("v1.32.1+k3s1"));
+    assert_eq!(w2.spec.target_k3s_version.as_deref(), Some("v1.32.1+k3s1"));
+    assert_eq!(w3.spec.target_k3s_version, None);
+
+    // 6. Agent sync delivers the scheduled target versions to worker-1.
+    let sync = svc
+        .handle_agent_sync(
+            &tokens["worker-1"],
+            AgentSyncRequest {
+                node_name: "worker-1".to_string(),
+                agent_version: "0.1.0".to_string(),
+                k3s_version: Some("v1.31.4+k3s1".to_string()),
+                active_leases: vec![],
+                cleaned_leases: vec![],
+                reboot_required: false,
+            },
+        )
+        .await
+        .expect("sync");
+    assert_eq!(sync.target_agent_version.as_deref(), Some("0.2.0"));
+    assert_eq!(sync.target_k3s_version.as_deref(), Some("v1.32.1+k3s1"));
+    assert!(sync.target_agent_url.is_some());
+    assert!(sync.target_agent_sha256.is_some());
+}

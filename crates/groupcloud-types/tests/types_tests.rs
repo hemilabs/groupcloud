@@ -197,4 +197,24 @@ fn gateway_protocol_roundtrip() {
     let parsed_sync: groupcloud_types::AgentSyncRequest =
         serde_json::from_str(legacy_sync_json).expect("legacy AgentSyncRequest");
     assert!(!parsed_sync.reboot_required);
+
+    // Verify ClusterUpgrade roundtrip and version string validation.
+    let up_req = GatewayRequest::ClusterUpgrade {
+        target_agent_version: Some("0.2.0".to_string()),
+        target_k3s_version: Some("v1.32.1+k3s1".to_string()),
+        nodes: vec!["worker-1".to_string()],
+    };
+    let up_json = serde_json::to_string(&up_req).expect("serialize upgrade req");
+    assert_eq!(
+        serde_json::from_str::<GatewayRequest>(&up_json).expect("deserialize upgrade req"),
+        up_req
+    );
+    assert!(groupcloud_types::validate_version_string("v1.31.4+k3s1").is_ok());
+    assert!(groupcloud_types::validate_version_string("0.2.0-rc.1").is_ok());
+    for bad in ["", "   ", "v1.31.4; rm -rf /", "v1.31\n4", "v1 2"] {
+        assert!(
+            groupcloud_types::validate_version_string(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
 }

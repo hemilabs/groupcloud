@@ -18,10 +18,16 @@ pub struct AgentConfig {
     pub poll_interval_secs: u64,
     #[serde(default = "default_watchdog_secs")]
     pub watchdog_interval_secs: u64,
+    #[serde(default = "default_k3s_install_url")]
+    pub k3s_install_url: String,
 }
 
 fn default_state_dir() -> PathBuf {
     PathBuf::from("/var/lib/groupcloud")
+}
+
+fn default_k3s_install_url() -> String {
+    "https://get.k3s.io".to_string()
 }
 
 const fn default_poll_secs() -> u64 {

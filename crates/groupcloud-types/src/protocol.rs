@@ -56,6 +56,12 @@ pub enum GatewayRequest {
     LeaseList {
         all: bool,
     },
+    ClusterUpgrade {
+        target_agent_version: Option<String>,
+        target_k3s_version: Option<String>,
+        #[serde(default)]
+        nodes: Vec<String>,
+    },
 }
 
 /// Structured gateway error returned to the CLI.

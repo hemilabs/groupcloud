@@ -19,6 +19,6 @@ pub use protocol::{
 };
 pub use validation::{
     validate_lease_days, validate_member_name, validate_node_name, validate_site_name,
-    validate_ssh_public_key, validate_uid, ValidationError, DEFAULT_LEASE_DAYS, MAX_LEASE_DAYS,
-    MAX_UID, MIN_UID,
+    validate_ssh_public_key, validate_uid, validate_version_string, ValidationError,
+    DEFAULT_LEASE_DAYS, MAX_LEASE_DAYS, MAX_UID, MIN_UID,
 };

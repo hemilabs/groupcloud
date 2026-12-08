@@ -7,12 +7,13 @@ use groupcloud_tailnet::{PolicyInput, TailnetPolicy, TailnetProvider};
 use groupcloud_types::{
     constant_time_eq_hex, generate_secret_token, sha256_bytes_hex, sha256_hex, validate_lease_days,
     validate_member_name, validate_node_name, validate_site_name, validate_ssh_public_key,
-    AgentLeaseSpec, AgentSyncRequest, AgentSyncResponse, ClusterHealthReport, ClusterStatus,
-    EnrollRequest, EnrollResponse, GatewayError, GatewayRequest, GatewayResponse, HealthFinding,
-    HealthSeverity, JoinToken, JoinTokenSpec, JoinTokenStatus, Lease, LeasePhase, LeaseSpec,
-    LeaseStatus, LeaseSummary, LeaseTarget, ManagedNode, ManagedNodeSpec, ManagedNodeStatus,
-    Member, MemberSpec, MemberStatus, MemberSummary, NodeJoinSnippet, NodePhase, NodeRole,
-    NodeSummary, ResourceQuotaSpec, MAX_LEASE_DAYS, MAX_UID, MIN_UID,
+    validate_version_string, AgentLeaseSpec, AgentSyncRequest, AgentSyncResponse,
+    ClusterHealthReport, ClusterStatus, EnrollRequest, EnrollResponse, GatewayError,
+    GatewayRequest, GatewayResponse, HealthFinding, HealthSeverity, JoinToken, JoinTokenSpec,
+    JoinTokenStatus, Lease, LeasePhase, LeaseSpec, LeaseStatus, LeaseSummary, LeaseTarget,
+    ManagedNode, ManagedNodeSpec, ManagedNodeStatus, Member, MemberSpec, MemberStatus,
+    MemberSummary, NodeJoinSnippet, NodePhase, NodeRole, NodeSummary, ResourceQuotaSpec,
+    MAX_LEASE_DAYS, MAX_UID, MIN_UID,
 };
 use thiserror::Error;
 use tokio::sync::{watch, Mutex, RwLock};
@@ -372,6 +373,19 @@ impl GroupcloudService {
                 }
                 let leases = self.list_leases(&caller, all).await?;
                 Ok(GatewayResponse::Leases(leases))
+            }
+            GatewayRequest::ClusterUpgrade {
+                target_agent_version,
+                target_k3s_version,
+                nodes,
+            } => {
+                require_admin(&caller)?;
+                let scheduled = self
+                    .schedule_cluster_upgrade(target_agent_version, target_k3s_version, &nodes)
+                    .await?;
+                Ok(GatewayResponse::Ok {
+                    message: format!("scheduled upgrade on {scheduled} node(s)"),
+                })
             }
         }
     }
@@ -1087,6 +1101,93 @@ impl GroupcloudService {
             .collect();
         out.sort_by(|a, b| a.lease_name.cmp(&b.lease_name));
         Ok(out)
+    }
+
+    async fn schedule_cluster_upgrade(
+        &self,
+        target_agent_version: Option<String>,
+        target_k3s_version: Option<String>,
+        requested_nodes: &[String],
+    ) -> Result<usize, ServiceError> {
+        let agent_ver = match target_agent_version {
+            Some(ref v) => Some(
+                validate_version_string(v).map_err(|e| ServiceError::BadRequest(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let k3s_ver = match target_k3s_version {
+            Some(ref v) => Some(
+                validate_version_string(v).map_err(|e| ServiceError::BadRequest(e.to_string()))?,
+            ),
+            None => None,
+        };
+        if agent_ver.is_none() && k3s_ver.is_none() {
+            return Err(ServiceError::BadRequest(
+                "at least one of target_agent_version or target_k3s_version must be provided"
+                    .to_string(),
+            ));
+        }
+
+        let all_nodes = self.store.list_nodes().await?;
+        let mut by_name: HashMap<String, ManagedNode> = all_nodes
+            .into_iter()
+            .map(|n| (n.spec.node_name.clone(), n))
+            .collect();
+
+        let is_eligible = |n: &ManagedNode| {
+            !n.spec.retired
+                && !matches!(
+                    n.status.as_ref().map(|s| s.phase),
+                    Some(NodePhase::Retired | NodePhase::Vanished)
+                )
+        };
+
+        let mut target_names: Vec<String> = if requested_nodes.is_empty() {
+            by_name
+                .values()
+                .filter(|n| is_eligible(n))
+                .map(|n| n.spec.node_name.clone())
+                .collect()
+        } else {
+            let mut seen = HashSet::new();
+            let mut selected = Vec::new();
+            for name in requested_nodes {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let node = by_name
+                    .get(name)
+                    .ok_or_else(|| ServiceError::NotFound(format!("node '{name}' not found")))?;
+                if !is_eligible(node) {
+                    return Err(ServiceError::BadRequest(format!(
+                        "node '{name}' is retired or vanished and cannot be upgraded"
+                    )));
+                }
+                selected.push(name.clone());
+            }
+            selected
+        };
+        target_names.sort();
+
+        for name in &target_names {
+            if let Some(mut node) = by_name.remove(name) {
+                if let Some(ref v) = agent_ver {
+                    node.spec.target_agent_version = Some(v.clone());
+                }
+                if let Some(ref v) = k3s_ver {
+                    node.spec.target_k3s_version = Some(v.clone());
+                }
+                self.store.upsert_node(&node).await?;
+            }
+        }
+
+        info!(
+            nodes = target_names.len(),
+            target_agent = ?agent_ver,
+            target_k3s = ?k3s_ver,
+            "scheduled fleet upgrade"
+        );
+        Ok(target_names.len())
     }
 
     /// Runs one full reconciliation pass across members, join tokens, nodes, leases, and tailnet ACLs.
