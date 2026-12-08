@@ -416,7 +416,20 @@ async fn main() -> Result<()> {
 
     let resp = handle_error_response(send_gateway_rpc(&cfg, &req).await?)?;
     if cli.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        let json = match &resp {
+            GatewayResponse::Status(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Member(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Members(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::JoinSnippet(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Nodes(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Node(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Lease(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Leases(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Ok { .. } | GatewayResponse::Error(_) => {
+                serde_json::to_string_pretty(&resp)?
+            }
+        };
+        println!("{json}");
         return Ok(());
     }
 

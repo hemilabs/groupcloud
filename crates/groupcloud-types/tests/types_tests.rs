@@ -153,4 +153,15 @@ fn gateway_protocol_roundtrip() {
     let json = serde_json::to_string(&resp).expect("serialize response");
     let decoded: GatewayResponse = serde_json::from_str(&json).expect("deserialize response");
     assert_eq!(resp, decoded);
+
+    // Verify sequence-bearing variants round-trip cleanly (regression test for serde tagging).
+    for list_resp in [
+        GatewayResponse::Members(vec![]),
+        GatewayResponse::Nodes(vec![]),
+        GatewayResponse::Leases(vec![]),
+    ] {
+        let j = serde_json::to_string(&list_resp).expect("serialize list response");
+        let d: GatewayResponse = serde_json::from_str(&j).expect("deserialize list response");
+        assert_eq!(list_resp, d);
+    }
 }

@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 const MANAGED_KEYS_DIR: &str = "/etc/ssh/groupcloud_keys";
 const CP_ADMIN_KEYS_FILE: &str = "/etc/ssh/groupcloud_admin_keys";
-const SSHD_DROPIN_FILE: &str = "/etc/ssh/sshd_config.d/90-groupcloud-leases.conf";
+const SSHD_DROPIN_FILE: &str = "/etc/ssh/sshd_config.d/20-groupcloud-leases.conf";
 const SUDOERS_DIR: &str = "/etc/sudoers.d";
 
 /// Abstraction over host Linux user, sudoers, SSH daemon, and binary upgrade operations.
@@ -77,7 +77,6 @@ AllowUsers {allow_list}\n"
                 format!(
                     "\nMatch User {lease_csv}\n\
     AuthorizedKeysFile {MANAGED_KEYS_DIR}/%u\n\
-    AuthorizedKeysCommand none\n\
     AllowTcpForwarding yes\n\
     PermitTTY yes\n"
                 )
@@ -277,21 +276,16 @@ impl SystemBackend for LinuxSystemBackend {
         let dropin_path = Path::new(SSHD_DROPIN_FILE);
         match render_sshd_dropin(role, tailnet_ip, active_leased_users) {
             None => {
-                // Worker with 0 active leases: ensure SSH is completely stopped & disabled.
+                // Worker with 0 active leases: stop/disable ssh.socket and ssh.service separately
+                // (passing alias `sshd.service` together causes `systemctl disable` to abort!).
                 if dropin_path.exists() {
                     let _ = std::fs::remove_file(dropin_path);
                 }
-                let _ = run_cmd(
-                    "systemctl",
-                    &[
-                        "disable",
-                        "--now",
-                        "ssh.socket",
-                        "ssh.service",
-                        "sshd.service",
-                    ],
-                );
-                let _ = run_cmd("systemctl", &["mask", "ssh.socket"]);
+                let _ = run_cmd("systemctl", &["stop", "ssh.socket"]);
+                let _ = run_cmd("systemctl", &["disable", "ssh.socket"]);
+                let _ = run_cmd("systemctl", &["stop", "ssh.service"]);
+                let _ = run_cmd("systemctl", &["disable", "ssh.service"]);
+                let _ = run_cmd("pkill", &["-x", "sshd"]);
                 debug!("worker has no active leases; ensured sshd is stopped");
             }
             Some(content) => {
@@ -300,9 +294,14 @@ impl SystemBackend for LinuxSystemBackend {
                 if changed {
                     atomic_write(dropin_path, content.as_bytes(), 0o644)?;
                 }
-                // Always keep ssh.socket masked so sshd binds only ListenAddress <tailnet_ip>.
+                // Keep ssh.socket stopped and disabled so sshd binds only ListenAddress <tailnet_ip>
+                // (never mask ssh.socket on Ubuntu 24.04, as ssh.service fails if ssh.socket is masked).
                 let _ = run_cmd("systemctl", &["stop", "ssh.socket"]);
-                let _ = run_cmd("systemctl", &["mask", "ssh.socket"]);
+                let _ = run_cmd("systemctl", &["disable", "ssh.socket"]);
+
+                // Ensure privilege separation directory exists before `sshd -t` (required on Ubuntu 24.04).
+                std::fs::create_dir_all("/run/sshd")?;
+                std::fs::set_permissions("/run/sshd", std::fs::Permissions::from_mode(0o755))?;
 
                 // Validate sshd configuration before reload/start.
                 let check = run_cmd("sshd", &["-t"])?;

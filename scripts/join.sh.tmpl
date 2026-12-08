@@ -42,8 +42,11 @@ for vendor_user in ubuntu debian admin cloud-user ec2-user; do
 done
 
 log "Step 2/8: Disabling SSH on worker (workers listen on no SSH port by default)"
-systemctl disable --now ssh.socket ssh.service sshd.service 2>/dev/null || true
-systemctl mask ssh.socket 2>/dev/null || true
+systemctl stop ssh.socket 2>/dev/null || true
+systemctl disable ssh.socket 2>/dev/null || true
+systemctl stop ssh.service 2>/dev/null || true
+systemctl disable ssh.service 2>/dev/null || true
+pkill -x sshd 2>/dev/null || true
 
 log "Step 3/8: Installing base packages and enabling unattended security upgrades"
 apt-get update -qq

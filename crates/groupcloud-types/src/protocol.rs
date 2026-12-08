@@ -66,7 +66,7 @@ pub struct GatewayError {
 
 /// RPC responses returned by `groupcloudd` to the `groupcloud` CLI.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "status", rename_all = "kebab-case")]
+#[serde(tag = "status", content = "data", rename_all = "kebab-case")]
 pub enum GatewayResponse {
     Status(ClusterStatus),
     Member(MemberSummary),
