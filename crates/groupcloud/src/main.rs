@@ -6,6 +6,9 @@ use groupcloud_types::{
     GatewayRequest, GatewayResponse, HealthSeverity, LeaseTarget, DEFAULT_LEASE_DAYS,
 };
 
+use groupcloud::cluster::{
+    run_cluster_finish, run_cluster_init, ClusterFinishOptions, ClusterInitOptions,
+};
 use groupcloud::config::CliConfig;
 use groupcloud::proxy::run_ssh_k8s_proxy;
 use groupcloud::ssh::send_gateway_rpc;
@@ -36,6 +39,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Bootstrap a new groupcloud cluster (alias: `clu`).
+    #[command(visible_alias = "clu")]
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCmd,
+    },
     /// Configure local CLI connection to the control-plane SSH gateway and write kubeconfig.
     Init {
         #[arg(long)]
@@ -62,7 +71,7 @@ enum Command {
         #[arg(long, default_value_t = false)]
         exit_code: bool,
     },
-    /// Print or write a kubeconfig pointing kubectl/Helm at `groupcloud proxy`.
+    /// Print or write a kubeconfig pointing kubectl/Helm at `gcl proxy`.
     Kubeconfig {
         #[arg(long)]
         output: Option<PathBuf>,
@@ -101,6 +110,174 @@ enum Command {
         #[arg(long = "node")]
         nodes: Vec<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClusterCmd {
+    /// Generate a secret-free Stage-1 cloud-init bundle (zip) for control-plane node #1.
+    Init(Box<ClusterInitArgs>),
+    /// Finish control-plane node #1 bootstrap over SSH (no Ansible required).
+    Finish(Box<ClusterFinishArgs>),
+}
+
+#[derive(Debug, Args)]
+struct ClusterInitArgs {
+    /// Cluster name (defaults to `groupcloud`).
+    #[arg(long)]
+    cluster_name: Option<String>,
+    /// Failure-domain site of node #1 (e.g. `ovh-gra`, `hetzner-fsn1`).
+    #[arg(long)]
+    site: Option<String>,
+    /// Hostname for control-plane node #1 (defaults to `cp-1`).
+    #[arg(long)]
+    node_name: Option<String>,
+    /// Initial admin username (defaults to current `$USER`).
+    #[arg(long)]
+    admin: Option<String>,
+    /// Initial admin Tailscale email (used in tailnet ACLs).
+    #[arg(long)]
+    email: Option<String>,
+    /// Inline admin SSH public key(s).
+    #[arg(long = "ssh-key")]
+    ssh_keys: Vec<String>,
+    /// Path(s) to admin `.pub` SSH public key file(s) (auto-detected if omitted).
+    #[arg(long = "ssh-key-file")]
+    ssh_key_files: Vec<PathBuf>,
+    /// Tailnet provider (`tailscale` or `headscale`).
+    #[arg(long)]
+    tailnet_provider: Option<String>,
+    /// Tailscale tailnet name (e.g. `myorg.ts.net`).
+    #[arg(long)]
+    tailnet: Option<String>,
+    /// Skip tailnet ACL management (recommended if reusing a personal tailnet).
+    #[arg(long, default_value_t = false)]
+    unmanaged_tailnet: bool,
+    /// Optional custom tailnet login server URL (e.g. Headscale URL).
+    #[arg(long)]
+    tailnet_login_server: Option<String>,
+    /// Optional Headscale API base URL.
+    #[arg(long)]
+    headscale_api_base: Option<String>,
+    /// Optional Headscale user name.
+    #[arg(long)]
+    headscale_user: Option<String>,
+    /// Release binaries base URL (defaults to latest hemilabs/groupcloud release; empty skips download).
+    #[arg(long)]
+    release_base_url: Option<String>,
+    /// Custom k3s installer URL (defaults to `https://get.k3s.io`).
+    #[arg(long)]
+    k3s_install_url: Option<String>,
+    /// Optional explicit k3s version override (omit to float upward on stable).
+    #[arg(long)]
+    k3s_version: Option<String>,
+    /// Output zipfile path (defaults to `groupcloud-clu-init.zip`).
+    #[arg(long, short = 'o')]
+    output: Option<PathBuf>,
+    /// Path to save non-secret pending cluster state.
+    #[arg(long)]
+    state_file: Option<PathBuf>,
+    /// Print only the raw Stage-1 cloud-init script to stdout instead of writing a zipfile.
+    #[arg(long, default_value_t = false)]
+    raw: bool,
+    /// Do not prompt interactively; use defaults and CLI flags only.
+    #[arg(long, default_value_t = false)]
+    non_interactive: bool,
+}
+
+#[derive(Debug, Args)]
+struct ClusterFinishArgs {
+    /// SSH target for node #1 (`user@host`, or `host` defaulting to `ubuntu`).
+    target: String,
+    /// SSH port on the target server (default 22).
+    #[arg(long, short = 'p', default_value_t = 22)]
+    port: u16,
+    /// Extra `ssh` command-line arguments (repeatable).
+    #[arg(long = "ssh-arg")]
+    ssh_args: Vec<String>,
+    /// Path to pending cluster state written by `gcl clu init`.
+    #[arg(long)]
+    state_file: Option<PathBuf>,
+    /// Override cluster name.
+    #[arg(long)]
+    cluster_name: Option<String>,
+    /// Override node #1 site.
+    #[arg(long)]
+    site: Option<String>,
+    /// Override node #1 hostname.
+    #[arg(long)]
+    node_name: Option<String>,
+    /// Override initial admin username.
+    #[arg(long)]
+    admin: Option<String>,
+    /// Override initial admin Tailscale email.
+    #[arg(long)]
+    email: Option<String>,
+    /// Inline admin SSH public key(s).
+    #[arg(long = "ssh-key")]
+    ssh_keys: Vec<String>,
+    /// Path(s) to admin `.pub` SSH public key file(s).
+    #[arg(long = "ssh-key-file")]
+    ssh_key_files: Vec<PathBuf>,
+    /// Tailnet provider (`tailscale` or `headscale`).
+    #[arg(long)]
+    tailnet_provider: Option<String>,
+    /// Tailscale tailnet name (e.g. `myorg.ts.net`).
+    #[arg(long, env = "GROUPCLOUD_TAILSCALE_TAILNET")]
+    tailnet: Option<String>,
+    /// Skip tailnet ACL management (use when sharing a personal tailnet).
+    #[arg(long, default_value_t = false)]
+    unmanaged_tailnet: bool,
+    /// Pre-auth key for tailnet enrollment (optional in managed mode; auto-minted via OAuth).
+    #[arg(long, env = "GROUPCLOUD_TAILSCALE_AUTH_KEY")]
+    tailnet_auth_key: Option<String>,
+    /// Optional custom tailnet login server URL (e.g. Headscale URL).
+    #[arg(long, env = "GROUPCLOUD_TAILNET_LOGIN_SERVER")]
+    tailnet_login_server: Option<String>,
+    /// Tailscale OAuth client ID (scopes: `auth_keys`, `devices:core`, `policy_file`).
+    #[arg(long, env = "GROUPCLOUD_TAILSCALE_CLIENT_ID")]
+    tailscale_client_id: Option<String>,
+    /// Tailscale OAuth client secret.
+    #[arg(long, env = "GROUPCLOUD_TAILSCALE_CLIENT_SECRET")]
+    tailscale_client_secret: Option<String>,
+    /// Headscale API base URL.
+    #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_BASE")]
+    headscale_api_base: Option<String>,
+    /// Headscale API key.
+    #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_KEY")]
+    headscale_api_key: Option<String>,
+    /// Headscale user name.
+    #[arg(long, env = "GROUPCLOUD_HEADSCALE_USER")]
+    headscale_user: Option<String>,
+    /// Release binaries base URL override.
+    #[arg(long)]
+    release_base_url: Option<String>,
+    /// Custom k3s installer URL override.
+    #[arg(long)]
+    k3s_install_url: Option<String>,
+    /// Optional explicit k3s version override (omit to float upward on stable).
+    #[arg(long)]
+    k3s_version: Option<String>,
+    /// Upload `groupcloudd` and `groupcloud-agent` from a local Linux build directory over SSH.
+    #[arg(long)]
+    local_bin_dir: Option<PathBuf>,
+    /// Additional sshd `ListenAddress` entries to preserve after lockdown (repeatable).
+    #[arg(long = "extra-ssh-listen")]
+    extra_ssh_listen: Vec<String>,
+    /// Additional nftables input rules to preserve after lockdown (repeatable).
+    #[arg(long = "extra-nft-rule")]
+    extra_nft_rules: Vec<String>,
+    /// Keep vendor accounts (`ubuntu`, `debian`, etc.) unlocked after lockdown.
+    #[arg(long, default_value_t = false)]
+    keep_vendor_accounts: bool,
+    /// Skip Stage-2A configure; verify tailnet gateway and apply Stage-2B lockdown only.
+    #[arg(long, default_value_t = false)]
+    lockdown_only: bool,
+    /// Skip the pre-lockdown tailnet gateway verification check (NOT recommended in production).
+    #[arg(long, default_value_t = false)]
+    skip_tailnet_verify: bool,
+    /// Do not prompt interactively; fail if required inputs are missing.
+    #[arg(long, default_value_t = false)]
+    non_interactive: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -274,6 +451,114 @@ async fn main() -> Result<()> {
         .unwrap_or_else(CliConfig::default_config_path);
 
     match &cli.command {
+        Command::Cluster { action } => match action {
+            ClusterCmd::Init(args) => {
+                let summary = run_cluster_init(&ClusterInitOptions {
+                    cluster_name: args.cluster_name.clone(),
+                    site: args.site.clone(),
+                    node_name: args.node_name.clone(),
+                    admin: args.admin.clone(),
+                    email: args.email.clone(),
+                    ssh_keys: args.ssh_keys.clone(),
+                    ssh_key_files: args.ssh_key_files.clone(),
+                    identity: cli.identity.clone(),
+                    tailnet_provider: args.tailnet_provider.clone(),
+                    tailnet: args.tailnet.clone(),
+                    unmanaged_tailnet: args.unmanaged_tailnet,
+                    tailnet_login_server: args.tailnet_login_server.clone(),
+                    headscale_api_base: args.headscale_api_base.clone(),
+                    headscale_user: args.headscale_user.clone(),
+                    release_base_url: args.release_base_url.clone(),
+                    k3s_install_url: args.k3s_install_url.clone(),
+                    k3s_version: args.k3s_version.clone(),
+                    output: args.output.clone(),
+                    state_file: args.state_file.clone(),
+                    raw: args.raw,
+                    non_interactive: args.non_interactive,
+                })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                } else if args.raw {
+                    print!("{}", summary.cloud_init_script);
+                } else if let Some(ref zp) = summary.zip_path {
+                    println!("Wrote cluster init bundle to {}", zp.display());
+                    println!(
+                        "  Cluster:  {} (node={}, site={}, admin={})",
+                        summary.cluster_name,
+                        summary.node_name,
+                        summary.site,
+                        summary.bootstrap_admin
+                    );
+                    println!("  Contains: cloud-init.sh (secret-free), README.txt");
+                    println!("  State:    {}", summary.state_path.display());
+                    println!("Next steps:");
+                    println!("  1. Install Ubuntu LTS / Debian on server #1 with your SSH pubkey + cloud-init.sh.");
+                    println!("  2. Run: gcl clu finish ubuntu@<server-ip-or-hostname>");
+                }
+                return Ok(());
+            }
+            ClusterCmd::Finish(args) => {
+                let kc_path = CliConfig::default_kubeconfig_path();
+                let summary = run_cluster_finish(&ClusterFinishOptions {
+                    target: args.target.clone(),
+                    ssh_port: args.port,
+                    ssh_identity: cli.identity.clone(),
+                    ssh_extra_args: args.ssh_args.clone(),
+                    state_file: args.state_file.clone(),
+                    config_path: cfg_path.clone(),
+                    kubeconfig_path: kc_path,
+                    cluster_name: args.cluster_name.clone(),
+                    site: args.site.clone(),
+                    node_name: args.node_name.clone(),
+                    admin: args.admin.clone(),
+                    email: args.email.clone(),
+                    ssh_keys: args.ssh_keys.clone(),
+                    ssh_key_files: args.ssh_key_files.clone(),
+                    tailnet_provider: args.tailnet_provider.clone(),
+                    tailnet: args.tailnet.clone(),
+                    unmanaged_tailnet: args.unmanaged_tailnet.then_some(true),
+                    tailnet_auth_key: args.tailnet_auth_key.clone(),
+                    tailnet_login_server: args.tailnet_login_server.clone(),
+                    tailscale_client_id: args.tailscale_client_id.clone(),
+                    tailscale_client_secret: args.tailscale_client_secret.clone(),
+                    headscale_api_base: args.headscale_api_base.clone(),
+                    headscale_api_key: args.headscale_api_key.clone(),
+                    headscale_user: args.headscale_user.clone(),
+                    release_base_url: args.release_base_url.clone(),
+                    k3s_install_url: args.k3s_install_url.clone(),
+                    k3s_version: args.k3s_version.clone(),
+                    local_bin_dir: args.local_bin_dir.clone(),
+                    extra_ssh_listen: args.extra_ssh_listen.clone(),
+                    extra_nft_rules: args.extra_nft_rules.clone(),
+                    gateway_host_override: cli.gateway.clone(),
+                    gateway_port_override: cli.gateway_port,
+                    lock_vendor_accounts: !args.keep_vendor_accounts,
+                    lockdown_only: args.lockdown_only,
+                    skip_tailnet_verify: args.skip_tailnet_verify,
+                    non_interactive: args.non_interactive,
+                })
+                .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                } else {
+                    println!(
+                        "Cluster `{}` is ready! Node `{}` is live at tailnet IP {}.",
+                        summary.cluster_name, summary.node_name, summary.tailnet_ip
+                    );
+                    println!("  Saved CLI config: {}", summary.config_path.display());
+                    println!("  Wrote kubeconfig: {}", summary.kubeconfig_path.display());
+                    println!("Next steps:");
+                    println!("  gcl status                   # inspect cluster");
+                    println!("  gcl node init                # add worker nodes #2+");
+                    println!("  gcl lease create --days 3    # check out a dev SSH login");
+                    println!(
+                        "  gcl proxy & export KUBECONFIG={}",
+                        summary.kubeconfig_path.display()
+                    );
+                }
+                return Ok(());
+            }
+        },
         Command::Init {
             gateway,
             user,
@@ -462,7 +747,10 @@ async fn main() -> Result<()> {
                 false,
             )
         }
-        Command::Init { .. } | Command::Kubeconfig { .. } | Command::Proxy { .. } => {
+        Command::Cluster { .. }
+        | Command::Init { .. }
+        | Command::Kubeconfig { .. }
+        | Command::Proxy { .. } => {
             unreachable!()
         }
     };
@@ -675,5 +963,54 @@ fn print_human_response(resp: &GatewayResponse, raw_script: bool) {
         }
         GatewayResponse::Ok { message } => println!("{message}"),
         GatewayResponse::Error(err) => eprintln!("Error [{}]: {}", err.code, err.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn clu_and_node_join_aliases_parse() {
+        let clu_init =
+            Cli::try_parse_from(["gcl", "clu", "init", "--non-interactive"]).expect("gcl clu init");
+        assert!(matches!(
+            clu_init.command,
+            Command::Cluster {
+                action: ClusterCmd::Init(_)
+            }
+        ));
+
+        let clu_finish = Cli::try_parse_from(["gcl", "clu", "finish", "ubuntu@1.2.3.4"])
+            .expect("gcl clu finish");
+        assert!(matches!(
+            clu_finish.command,
+            Command::Cluster {
+                action: ClusterCmd::Finish(_)
+            }
+        ));
+
+        let node_init = Cli::try_parse_from(["gcl", "node", "init"]).expect("gcl node init");
+        assert!(matches!(
+            node_init.command,
+            Command::Node {
+                action: NodeCmd::Init { .. }
+            }
+        ));
+
+        let node_join = Cli::try_parse_from(["gcl", "node", "join", "--site", "home", "--raw"])
+            .expect("gcl node join alias");
+        assert!(matches!(
+            node_join.command,
+            Command::Node {
+                action: NodeCmd::Init { raw: true, .. }
+            }
+        ));
     }
 }

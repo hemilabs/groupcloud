@@ -497,4 +497,5 @@ if [[ "${LOCK_VENDOR_ACCOUNTS}" == "true" ]]; then
 fi
 
 systemctl enable --now groupcloud-agent
+rm -rf /tmp/groupcloud-bootstrap
 log "Control-plane lockdown complete on ${TAILNET_IP}"
