@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
+.env
+.e2e-cache/
+.pytest_cache/
+__pycache__/
+*.qcow2
+*.iso
+*.img

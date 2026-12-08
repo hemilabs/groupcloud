@@ -1,0 +1,189 @@
+use base64::Engine;
+use thiserror::Error;
+
+/// Inclusive lower bound for groupcloud member UIDs/GIDs.
+pub const MIN_UID: u32 = 10_000;
+/// Inclusive upper bound for groupcloud member UIDs/GIDs.
+pub const MAX_UID: u32 = 59_999;
+/// Default lease duration in days.
+pub const DEFAULT_LEASE_DAYS: u32 = 7;
+/// Maximum allowed lease duration in days.
+pub const MAX_LEASE_DAYS: u32 = 30;
+
+const RESERVED_USERNAMES: &[&str] = &[
+    "root",
+    "groupcloud",
+    "gc-admin",
+    "admin",
+    "administrator",
+    "nobody",
+    "nogroup",
+    "ubuntu",
+    "debian",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "systemd-network",
+    "systemd-resolve",
+    "sshd",
+    "k3s",
+    "garage",
+    "juicefs",
+    "all",
+    "default",
+    "kube-system",
+];
+
+const ALLOWED_SSH_KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ValidationError {
+    #[error("invalid username '{0}': must match ^[a-z][a-z0-9-]{{0,30}}$ and not be reserved")]
+    InvalidUsername(String),
+    #[error("invalid site name '{0}': must match ^[a-z0-9][a-z0-9-]{{0,62}}$")]
+    InvalidSiteName(String),
+    #[error("invalid node name '{0}': must be a valid DNS-1123 subdomain label (1..=63 chars)")]
+    InvalidNodeName(String),
+    #[error("invalid UID {0}: must be in range {MIN_UID}..={MAX_UID}")]
+    InvalidUid(u32),
+    #[error("invalid lease duration {days} days: must be in range 1..={max}")]
+    InvalidLeaseDays { days: u32, max: u32 },
+    #[error("invalid SSH public key: {0}")]
+    InvalidSshKey(String),
+}
+
+/// Validates a member username (compatible with POSIX usernames and Kubernetes namespaces).
+pub fn validate_member_name(name: &str) -> Result<(), ValidationError> {
+    if name.is_empty() || name.len() > 31 || RESERVED_USERNAMES.contains(&name) {
+        return Err(ValidationError::InvalidUsername(name.to_string()));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_lowercase() || bytes[bytes.len() - 1] == b'-' {
+        return Err(ValidationError::InvalidUsername(name.to_string()));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(ValidationError::InvalidUsername(name.to_string()));
+    }
+    Ok(())
+}
+
+/// Validates a site or region label value.
+pub fn validate_site_name(site: &str) -> Result<(), ValidationError> {
+    if !is_dns_label(site) {
+        return Err(ValidationError::InvalidSiteName(site.to_string()));
+    }
+    Ok(())
+}
+
+/// Validates a Kubernetes node name (DNS-1123 label).
+pub fn validate_node_name(node: &str) -> Result<(), ValidationError> {
+    if !is_dns_label(node) {
+        return Err(ValidationError::InvalidNodeName(node.to_string()));
+    }
+    Ok(())
+}
+
+fn is_dns_label(s: &str) -> bool {
+    if s.is_empty() || s.len() > 63 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let starts_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let ends_ok =
+        bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit();
+    starts_ok
+        && ends_ok
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Validates that a UID falls in the dedicated groupcloud member range.
+pub fn validate_uid(uid: u32) -> Result<(), ValidationError> {
+    if (MIN_UID..=MAX_UID).contains(&uid) {
+        Ok(())
+    } else {
+        Err(ValidationError::InvalidUid(uid))
+    }
+}
+
+/// Validates a requested lease duration against a configured maximum.
+pub fn validate_lease_days(days: u32, max_days: u32) -> Result<(), ValidationError> {
+    if days >= 1 && days <= max_days {
+        Ok(())
+    } else {
+        Err(ValidationError::InvalidLeaseDays {
+            days,
+            max: max_days,
+        })
+    }
+}
+
+/// Validates and normalizes an OpenSSH public key line, rejecting options, control characters,
+/// or injection payloads. Returns `<key-type> <base64-blob>` (stripping comments to prevent
+/// injection into `authorized_keys` lines).
+pub fn validate_ssh_public_key(raw: &str) -> Result<String, ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::InvalidSshKey("empty key".to_string()));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ValidationError::InvalidSshKey(
+            "contains control characters or newlines".to_string(),
+        ));
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let key_type = parts
+        .next()
+        .ok_or_else(|| ValidationError::InvalidSshKey("missing key type".to_string()))?;
+    if !ALLOWED_SSH_KEY_TYPES.contains(&key_type) {
+        return Err(ValidationError::InvalidSshKey(format!(
+            "unsupported key type or unexpected prefix options: '{key_type}'"
+        )));
+    }
+    let key_blob = parts
+        .next()
+        .ok_or_else(|| ValidationError::InvalidSshKey("missing key data".to_string()))?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(key_blob)
+        .map_err(|e| ValidationError::InvalidSshKey(format!("invalid base64 key blob: {e}")))?;
+    if decoded.len() < 16 {
+        return Err(ValidationError::InvalidSshKey(
+            "key blob too short".to_string(),
+        ));
+    }
+    // Verify the wire-format algorithm prefix inside the SSH blob matches key_type.
+    if decoded.len() < 4 {
+        return Err(ValidationError::InvalidSshKey(
+            "truncated key blob".to_string(),
+        ));
+    }
+    let alg_len = u32::from_be_bytes([decoded[0], decoded[1], decoded[2], decoded[3]]) as usize;
+    if decoded.len() < 4 + alg_len {
+        return Err(ValidationError::InvalidSshKey(
+            "malformed SSH wire header".to_string(),
+        ));
+    }
+    let wire_alg = std::str::from_utf8(&decoded[4..4 + alg_len])
+        .map_err(|_| ValidationError::InvalidSshKey("non-UTF8 algorithm name".to_string()))?;
+    if wire_alg != key_type {
+        return Err(ValidationError::InvalidSshKey(format!(
+            "key type '{key_type}' does not match blob algorithm '{wire_alg}'"
+        )));
+    }
+
+    Ok(format!("{key_type} {key_blob}"))
+}
