@@ -685,10 +685,6 @@ def main() -> int:
                 str(pending_state),
                 "--local-bin-dir",
                 str(bin_dir),
-                "--tailnet-auth-key",
-                cp_auth_key,
-                "--headscale-api-key",
-                hs_api_key,
                 # Permit the QEMU SLIRP management channel (10.0.2.15:22) so the host
                 # test driver can invoke gcl CLI & gc-admin recovery SSH.
                 "--extra-ssh-listen",
@@ -699,7 +695,11 @@ def main() -> int:
                 "ip saddr 192.168.77.0/24 accept",
                 *ssh_opts,
                 "--non-interactive",
-            ]
+            ],
+            env={
+                "GROUPCLOUD_TAILSCALE_AUTH_KEY": cp_auth_key,
+                "GROUPCLOUD_HEADSCALE_API_KEY": hs_api_key,
+            },
         )
         log("`gcl clu finish` bootstrapped and locked down cp-1 successfully!")
 
