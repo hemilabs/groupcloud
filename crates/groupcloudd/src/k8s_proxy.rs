@@ -111,10 +111,14 @@ impl K8sImpersonationProxy {
             .context("kubeconfig contains no users")?
             .user;
 
-        let mut builder = reqwest::Client::builder().use_rustls_tls();
         if cluster.insecure_skip_tls_verify {
-            builder = builder.danger_accept_invalid_certs(true);
+            anyhow::bail!(
+                "kubeconfig {} sets insecure-skip-tls-verify: true, which is not permitted",
+                path.display()
+            );
         }
+
+        let mut builder = reqwest::Client::builder().use_rustls_tls();
 
         if let Some(ref ca_b64) = cluster.certificate_authority_data {
             let pem = base64::engine::general_purpose::STANDARD
@@ -276,4 +280,64 @@ fn plain_error(status: StatusCode, msg: &str) -> Response<Body> {
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(msg.to_string()))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_kubeconfig_path_rejects_insecure_skip_tls_verify() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kubeconfig.yaml");
+        std::fs::write(
+            &path,
+            r"apiVersion: v1
+kind: Config
+clusters:
+- name: default
+  cluster:
+    server: https://127.0.0.1:6443
+    insecure-skip-tls-verify: true
+users:
+- name: default
+  user:
+    token: test-token
+",
+        )
+        .expect("write kubeconfig");
+
+        let Err(err) = K8sImpersonationProxy::from_kubeconfig_path(&path) else {
+            panic!("expected insecure-skip-tls-verify kubeconfig to be rejected");
+        };
+        assert!(
+            err.to_string().contains("insecure-skip-tls-verify"),
+            "unexpected error message: {err:#}"
+        );
+    }
+
+    #[test]
+    fn from_kubeconfig_path_accepts_verified_tls_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kubeconfig.yaml");
+        std::fs::write(
+            &path,
+            r"apiVersion: v1
+kind: Config
+clusters:
+- name: default
+  cluster:
+    server: https://127.0.0.1:6443
+users:
+- name: default
+  user:
+    token: test-token
+",
+        )
+        .expect("write kubeconfig");
+
+        let proxy = K8sImpersonationProxy::from_kubeconfig_path(&path)
+            .expect("standard kubeconfig should load");
+        assert_eq!(proxy.upstream_base, "https://127.0.0.1:6443");
+    }
 }
