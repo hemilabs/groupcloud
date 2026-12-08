@@ -498,7 +498,14 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             ClusterCmd::Finish(args) => {
-                let kc_path = CliConfig::default_kubeconfig_path();
+                let kc_path = if cli.config.is_some() {
+                    cfg_path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join("kubeconfig")
+                } else {
+                    CliConfig::default_kubeconfig_path()
+                };
                 let summary = run_cluster_finish(&ClusterFinishOptions {
                     target: args.target.clone(),
                     ssh_port: args.port,

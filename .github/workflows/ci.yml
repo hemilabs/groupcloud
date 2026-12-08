@@ -104,14 +104,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Enable /dev/kvm access and install QEMU/xorriso/ansible/kubectl
+      - name: Enable /dev/kvm access and install QEMU/xorriso/kubectl
         run: |
           if [ -e /dev/kvm ]; then
             sudo chmod 666 /dev/kvm
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils xorriso python3-pip
-          python3 -m pip install --user --break-system-packages ansible-core
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils xorriso
           KUBECTL_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
           curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
           sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl

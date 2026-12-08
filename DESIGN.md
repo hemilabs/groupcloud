@@ -22,7 +22,7 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
 ```text
   laptop                         control plane (promoted datacenter nodes)
  +------------+                 +------------------------------------------+
- | groupcloud |                 | groupcloudd: SSH gateway + reconcilers   |
+ | gcl        |                 | groupcloudd: SSH gateway + reconcilers   |
  | kubectl    |                 | k3s servers (etcd), JuiceFS metadata     |
  | ssh, scp   |                 +------------------------------------------+
  +------------+                                      |
@@ -55,33 +55,47 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
 | Ingress | Traefik with ACME certificates | Bundled with k3s |
 | GPU | NVIDIA GPU Operator | Standard way to expose GPUs to pods |
 | Metering | Prometheus | Usage and contribution reporting |
-| Custom code | Rust | CLI and daemon |
-| Cluster config | Ansible | Control-plane hosts and in-cluster components |
+| Custom code | Rust | CLI (`gcl`) and daemons (`groupcloudd`, `groupcloud-agent`) |
+| Cluster config | `gcl clu` over SSH + optional Ansible | Zero-Ansible laptop bootstrap; optional Ansible for HA/ops |
 
 ## Components we build
 
-- **`groupcloud` CLI:** The single tool for members and admins. Opens an SSH
-  tunnel to the gateway and presents the Kubernetes API locally, so `kubectl`
+- **`gcl` CLI:** The single zero-dependency Rust binary for members and admins
+  (local deps: `gcl`, `ssh`, Tailscale). Bootstraps clusters (`gcl clu init` /
+  `gcl clu finish`), mints worker bundles (`gcl node init`), opens an SSH
+  tunnel to the gateway, and presents the Kubernetes API locally so `kubectl`
   and Helm work unchanged.
 - **`groupcloudd`:** One in-cluster daemon with a per-node agent. The daemon
-  hosts the SSH gateway, mints node join snippets, and reconciles users, node
+  hosts the SSH gateway, mints node join bundles, and reconciles users, node
   ownership, leases, storage pool membership, and tailnet policy. The agent
   applies leases and upgrades on its box.
-- **Join script:** The cloud-init payload that turns a fresh vendor install
-  into a worker.
-- **Ansible playbooks:** Create the cluster, configure control-plane hosts,
-  and install and upgrade the pinned set of upstream components.
+- **Cloud-init scripts:** A secret-free Stage-1 control-plane prep script
+  (`gcl clu init`) and a single-use worker join script (`gcl node init`) that
+  turn fresh vendor installs into cluster nodes.
+- **Optional Ansible playbooks:** Multi-node HA control-plane operations,
+  upgrades, `kured` maintenance, and etcd snapshot restores. Upstream
+  components float upward on stable channels by default rather than hard-pinning
+  stale patch versions.
 
 ## Key flows
 
 ### Cluster creation
 
-An admin runs the playbooks against the first machines. The control plane is
-one or three k3s servers with embedded etcd on nodes the admin promotes.
-Control-plane nodes sit in one low-latency datacenter region, never at a home
-site, because etcd needs a stable quorum and holds every cluster secret. They
-are full members by default, with member workloads, pooled storage, and
-leases; an admin can dedicate them to the control plane as the cluster grows.
+An admin runs `gcl clu init` to generate a secret-free Stage-1 cloud-init
+zipfile, pastes `cloud-init.sh` + their SSH public key into the server
+provider's fresh OS install (Ubuntu LTS or Debian), and finishes bootstrap over
+SSH with `gcl clu finish ubuntu@<host>` (no Ansible required on the laptop).
+`gcl clu finish` sends Tailscale credentials exclusively over encrypted SSH,
+verifies tailnet gateway reachability from the laptop *before* closing public
+port 22, locks down `sshd` and `nftables`, and writes local CLI config
+automatically.
+
+The control plane is one or three k3s servers with embedded etcd on nodes the
+admin promotes. Control-plane nodes sit in one low-latency datacenter region,
+never at a home site, because etcd needs a stable quorum and holds every
+cluster secret. They are full members by default, with member workloads, pooled
+storage, and leases; an admin can dedicate them to the control plane as the
+cluster grows.
 
 ### Node join and leave
 

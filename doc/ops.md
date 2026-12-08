@@ -62,7 +62,7 @@ For stateful databases such as PostgreSQL:
   rather than running live database files over a WAN filesystem.
 - Connect from pods via cluster DNS
   (`company-pg-rw.shared-db.svc.cluster.local:5432`) and from laptops over
-  `groupcloud proxy` via:
+  `gcl proxy` via:
   ```bash
   kubectl -n shared-db port-forward svc/company-pg-rw 5432:5432
   ```
@@ -73,28 +73,77 @@ Register regular members or admins, inspect membership, and revoke access:
 
 ```bash
 # Add a regular member
-groupcloud member add bob \
+gcl member add bob \
   --ssh-key-file ~/keys/bob.pub \
   --email bob@example.com
 
 # Add an admin
-groupcloud member add carol \
+gcl member add carol \
   --ssh-key-file ~/keys/carol.pub \
   --email carol@example.com \
   --admin
 
 # List members (UID, admin flag, namespace, key count, status)
-groupcloud member list
+gcl member list
 
 # Revoke immediately (kills proxy sessions, SSH access, leases, pods, nodes)
-groupcloud member remove bob
+gcl member remove bob
 ```
 
-## Control-plane bootstrap and upgrades
+## Cluster creation (zero Ansible)
 
-Copy `ansible/inventory.example.yml` to `ansible/inventory.yml`, fill in your
-1 or 3 datacenter control-plane hosts and Tailscale credentials, build Linux
-release binaries (`cargo build --release --workspace`), and run Ansible:
+Creating a cluster from your laptop requires only **`gcl`**, **OpenSSH
+(`ssh`)**, and **Tailscale** — no Ansible, Python, or Rust toolchain.
+
+### Tailscale prerequisites
+
+- **Dedicated tailnet (recommended for teams):** `groupcloudd` reconciles the
+  tailnet ACL policy so member devices can reach cluster nodes while nodes
+  cannot initiate connections to laptops. Create a Tailscale OAuth client in
+  the Tailscale admin console with write scopes for **`auth_keys`**,
+  **`devices:core`**, and **`policy_file`**. `gcl clu finish` automatically
+  declares `tag:groupcloud-cp` / `tag:groupcloud-node` in `tagOwners` and
+  mints a tagged auth key for node #1 so you cannot lock yourself out.
+- **Personal tailnet quickstart (`--unmanaged-tailnet`):** If you are testing
+  on an existing personal tailnet and do not want `groupcloudd` to overwrite
+  your tailnet ACLs, pass `--unmanaged-tailnet` and a standard Tailscale
+  pre-auth key.
+
+### Bootstrap node #1 (control plane + full worker)
+
+```bash
+# 1. Generate a secret-free Stage-1 cloud-init zipfile (prompts interactively or accepts flags)
+gcl clu init
+
+# 2. Reinstall Ubuntu LTS (24.04/26.04) or Debian 12 at your provider (OVH, Hetzner, etc.),
+#    pasting your SSH public key and `cloud-init.sh` from `groupcloud-clu-init.zip`.
+#    (`cloud-init.sh` contains zero secrets.)
+
+# 3. Finish bootstrap over SSH (sends Tailscale secrets over SSH stdin, verifies
+#    tailnet connectivity BEFORE closing public port 22, and saves local CLI config)
+gcl clu finish ubuntu@<server-ip-or-hostname>
+
+# 4. Inspect your 1-node cluster and add worker nodes #2+
+gcl status
+gcl node init
+```
+
+If `gcl clu finish` cannot reach `groupcloud@<cp-tailnet-ip>` from your laptop
+(for example, if Tailscale is not running locally yet), it leaves public SSH
+open and exits safely; once Tailscale is up, complete lockdown with:
+
+```bash
+gcl clu finish --lockdown-only ubuntu@<server-ip-or-hostname>
+```
+
+## Optional Ansible playbooks (HA control plane and ops)
+
+For multi-node (3-node HA) control planes or Ansible-managed upgrades, copy
+`ansible/inventory.example.yml` to `ansible/inventory.yml` and run Ansible.
+Upstream `k3s` and `kured` versions float upward on stable/latest channels by
+default in `ansible/versions.yml` (set explicit values only to override), and
+verified release binaries are downloaded automatically when
+`control_plane_local_bin_dir` is unset:
 
 ```bash
 cd ansible
@@ -125,14 +174,14 @@ Workers have no standing admin SSH. Inspect all active leases and check out a
 short-lived privileged lease for root diagnostics or repairs:
 
 ```bash
-groupcloud lease list --all
-groupcloud lease create --node worker-01 --days 1 --admin
+gcl lease list --all
+gcl lease create --node worker-01 --days 1 --admin
 
 ssh alice@100.64.0.12
 sudo systemctl status k3s-agent
 
 # Release immediately when finished
-groupcloud lease release <lease-name>
+gcl lease release <lease-name>
 ```
 
 Recover a worker whose agent cannot apply a lease via its provider console or
@@ -142,22 +191,21 @@ reinstall it.
 
 Keep routine single-admin upkeep automated across every layer:
 
-- **Cluster health checks and alerts (`groupcloud doctor`):** Run
-  `groupcloud doctor` to check node readiness, stale heartbeats, pending
+- **Cluster health checks and alerts (`gcl doctor`):** Run
+  `gcl doctor` to check node readiness, stale heartbeats, pending
   reboots (`/var/run/reboot-required`), agent and `k3s` version drift,
   vanished nodes, and leases expiring within 24 hours. Pass `--exit-code` in
   cron or monitoring jobs to exit with status `2` when degraded. Set
   `control_plane_alert_webhook_url` (`GROUPCLOUD_ALERT_WEBHOOK_URL`) to post
   deduplicated JSON alerts whenever cluster health degrades:
   ```bash
-  groupcloud doctor --exit-code
+  gcl doctor --exit-code
   ```
-- **Fleet upgrades (`groupcloud upgrade` + `ansible/versions.yml`):** Pin
-  cluster versions in `ansible/versions.yml`, roll out control-plane updates
-  sequentially with `ansible/playbooks/upgrade-control-plane.yml`, and trigger
-  worker `groupcloud-agent` and `k3s` rollouts without SSH logins:
+- **Fleet upgrades (`gcl upgrade`):** Upstream defaults float upward on stable
+  channels (`ansible/versions.yml`), and you can roll out targeted worker
+  `groupcloud-agent` or `k3s` updates without SSH logins:
   ```bash
-  groupcloud upgrade --agent-version 0.2.0 --k3s-version v1.31.5+k3s1
+  gcl upgrade --agent-version 0.2.0 --k3s-version v1.32.1+k3s1
   ```
 - **OS security patches and safe rolling reboots (`unattended-upgrades` +
   `kured`):** All hosts install Debian/Ubuntu security updates automatically

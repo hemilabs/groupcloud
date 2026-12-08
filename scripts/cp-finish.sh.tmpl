@@ -85,6 +85,8 @@ transition_sshd_service() {
     systemctl reset-failed ssh.service 2>/dev/null || true
     systemctl enable ssh.service
     systemctl daemon-reload
+    mkdir -p /run/sshd
+    chmod 0755 /run/sshd
     /usr/sbin/sshd -t
     systemctl start ssh.service
   else
@@ -392,23 +394,22 @@ EOF
 
   cat >/etc/ssh/sshd_config.d/95-groupcloud-cp-match.conf <<EOF
 # Managed by gcl clu finish. Match blocks must appear after global directives.
+
+# Standing recovery admin SSH (works even when k3s/etcd/groupcloudd are down).
 Match User gc-admin
     AuthorizedKeysFile /etc/ssh/groupcloud_admin_keys
-    AllowTcpForwarding no
-    AllowAgentForwarding no
-    PermitTunnel no
-    X11Forwarding no
+    AllowTcpForwarding yes
+    PermitTTY yes
 
+# Restricted groupcloud CLI and kubectl/Helm tunnel gateway.
 Match User groupcloud
-    AuthorizedKeysFile none
     AuthorizedKeysCommand /usr/local/bin/groupcloudd auth-keys --socket ${GATEWAY_SOCKET} %u
     AuthorizedKeysCommandUser groupcloud
+    AuthorizedKeysFile none
     AllowTcpForwarding no
-    AllowAgentForwarding no
-    PermitTunnel no
-    PermitTTY no
     X11Forwarding no
-    ForceCommand /usr/local/bin/groupcloudd bridge --socket ${GATEWAY_SOCKET}
+    PermitTTY no
+    PermitUserRC no
 EOF
 
   transition_sshd_service

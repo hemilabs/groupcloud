@@ -23,23 +23,41 @@ machines.
 
 ## Quick start
 
+### Create a cluster (zero Ansible required)
+
+Local laptop requirements: `gcl`, OpenSSH (`ssh`), and Tailscale.
+
+```bash
+# 1. Generate a secret-free Stage-1 cloud-init zipfile for server #1
+gcl clu init
+
+# 2. Reinstall Ubuntu LTS (24.04/26.04) or Debian 12 at your provider
+#    (OVH, Hetzner, etc.) with your SSH pubkey + cloud-init.sh from the zip
+
+# 3. Finish control-plane + worker #1 bootstrap over SSH
+gcl clu finish ubuntu@<server-ip-or-hostname>
+
+# 4. Add worker nodes #2+ (writes a single-use cloud-init zipfile)
+gcl node init
+```
+
 ### Members
 
 Ask a cluster admin to invite you to the tailnet and register your SSH public
-key, then initialize the CLI, tunnel the Kubernetes API, and check out a dev
+key, then initialize `gcl`, tunnel the Kubernetes API, and check out a dev
 login:
 
 ```bash
 # Configure CLI and kubeconfig against a control-plane node
-groupcloud init --gateway <cp-tailnet-ip> --identity ~/.ssh/id_ed25519
+gcl init --gateway <cp-tailnet-ip> --identity ~/.ssh/id_ed25519
 
 # Serve the Kubernetes API locally for unmodified kubectl and helm
-groupcloud proxy &
+gcl proxy &
 export KUBECONFIG=~/.config/groupcloud/kubeconfig
 kubectl get pods
 
 # Check out a time-bounded dev SSH login (connect directly over WireGuard)
-groupcloud lease create --days 3
+gcl lease create --days 3
 ```
 
 See [`doc/guide.md`](doc/guide.md) for batch jobs, services, quotas, SSH
@@ -55,17 +73,17 @@ suites:
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-shellcheck scripts/join.sh.tmpl
+shellcheck scripts/join.sh.tmpl scripts/cp-prep.sh.tmpl scripts/cp-finish.sh.tmpl
 (cd ansible && ansible-lint \
   playbooks/bootstrap-control-plane.yml \
   playbooks/upgrade-control-plane.yml)
 
-# Tier 2: containerized k3s + OpenSSH ForceCommand + CLI + kubectl
+# Tier 2: containerized k3s + OpenSSH ForceCommand + gcl CLI + kubectl
 # Requires: Docker, kubectl
 python3 tests/integration/run_k3s_integration.py
 
-# Tier 3: rootless QEMU/KVM multi-VM cluster + Headscale
-# Requires: /dev/kvm, qemu, xorriso, ansible, docker
+# Tier 3: rootless QEMU/KVM multi-VM cluster + Headscale (`gcl clu init/finish` + `gcl node init`)
+# Requires: /dev/kvm, qemu, xorriso, docker, kubectl
 python3 tests/e2e/run_kvm_e2e.py
 ```
 
