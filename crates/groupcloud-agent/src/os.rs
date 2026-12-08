@@ -452,10 +452,13 @@ impl SystemBackend for LinuxSystemBackend {
         let version = validate_version_string(target_version)?;
         let url = validate_install_url(install_url)?;
 
-        let tmp_script = PathBuf::from(format!(
-            "/tmp/groupcloud-k3s-install-{}.sh",
-            std::process::id()
-        ));
+        // Stage the downloaded installer inside a root-only 0700 runtime directory (never /tmp)
+        // so unprivileged leased users cannot tamper with or symlink-race the script.
+        let stage_dir = Path::new("/run/groupcloud-agent");
+        std::fs::create_dir_all(stage_dir)
+            .with_context(|| format!("creating {}", stage_dir.display()))?;
+        std::fs::set_permissions(stage_dir, std::fs::Permissions::from_mode(0o700))?;
+        let tmp_script = stage_dir.join(format!("k3s-install-{}.sh", std::process::id()));
         let _guard = TempFileGuard::new(tmp_script.clone());
 
         let tmp_str = tmp_script
