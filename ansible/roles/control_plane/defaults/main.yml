@@ -1,0 +1,34 @@
+---
+control_plane_cluster_name: "groupcloud"
+control_plane_site: "datacenter"
+control_plane_k3s_version: "v1.31.4+k3s1"
+control_plane_k3s_install_url: "https://get.k3s.io"
+control_plane_node_api_port: 8443
+control_plane_gateway_socket: "/run/groupcloudd/gateway.sock"
+control_plane_agent_binaries_dir: "/var/lib/groupcloudd/binaries"
+control_plane_local_bin_dir: ""
+control_plane_arch: "x86_64"
+
+control_plane_bootstrap_admin: "admin"
+control_plane_bootstrap_admin_email: ""
+control_plane_bootstrap_admin_keys: []
+
+control_plane_tailnet_provider: "tailscale"
+control_plane_unmanaged_tailnet: false
+control_plane_tailscale_auth_key: ""
+control_plane_tailscale_login_server: ""
+control_plane_tailscale_tailnet: ""
+control_plane_tailscale_client_id: ""
+control_plane_tailscale_client_secret: ""
+control_plane_headscale_api_base: ""
+control_plane_headscale_api_key: ""
+control_plane_headscale_user: "groupcloud"
+
+control_plane_reconcile_interval_secs: 10
+control_plane_vanish_grace_secs: 86400
+control_plane_max_lease_days: 30
+
+# Production default is empty (SSH binds tailnet IP only, nftables drops all non-tailnet inbound).
+control_plane_extra_ssh_listen_addresses: []
+control_plane_extra_nft_input_rules: []
+control_plane_lock_vendor_accounts: true

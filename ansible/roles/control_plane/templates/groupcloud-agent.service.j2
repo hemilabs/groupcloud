@@ -1,0 +1,13 @@
+[Unit]
+Description=groupcloud per-node lease and upgrade agent
+After=network-online.target tailscaled.service groupcloudd.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/groupcloud-agent --config /etc/groupcloud/agent.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

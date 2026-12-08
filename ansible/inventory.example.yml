@@ -1,0 +1,35 @@
+---
+# Example inventory for a 1-node or 3-node groupcloud control plane.
+# Control-plane nodes must sit in a single low-latency datacenter region (never at home).
+all:
+  vars:
+    control_plane_cluster_name: "my-groupcloud"
+    control_plane_site: "hetzner-fsn1"
+    control_plane_k3s_version: "v1.31.4+k3s1"
+    control_plane_bootstrap_admin: "alice"
+    control_plane_bootstrap_admin_email: "alice@example.com"
+    control_plane_bootstrap_admin_keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyReplaceMe alice@laptop"
+    # Tailnet provider: "tailscale" (production SaaS) or "headscale" (local/CI E2E).
+    control_plane_tailnet_provider: "tailscale"
+    control_plane_tailscale_tailnet: "example.ts.net"
+    # Provide secrets via ansible-vault or --extra-vars:
+    # control_plane_tailscale_auth_key: "tskey-auth-..."
+    # control_plane_tailscale_client_id: "..."
+    # control_plane_tailscale_client_secret: "..."
+    # Path on the Ansible controller containing built Linux binaries:
+    # control_plane_local_bin_dir: "../target/release"
+
+  children:
+    control_plane:
+      hosts:
+        cp-1:
+          ansible_host: 203.0.113.10
+          ansible_user: root
+        # Add cp-2 and cp-3 for a 3-node HA embedded-etcd control plane:
+        # cp-2:
+        #   ansible_host: 203.0.113.11
+        #   ansible_user: root
+        # cp-3:
+        #   ansible_host: 203.0.113.12
+        #   ansible_user: root

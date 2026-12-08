@@ -1,0 +1,7 @@
+---
+- name: Bootstrap groupcloud control plane (1 or 3 k3s servers with embedded etcd)
+  hosts: control_plane
+  become: true
+  serial: 1
+  roles:
+    - role: control_plane

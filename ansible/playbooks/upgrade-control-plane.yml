@@ -1,0 +1,38 @@
+---
+- name: Rolling upgrade of groupcloud control plane binaries and k3s
+  hosts: control_plane
+  become: true
+  serial: 1
+  tasks:
+    - name: Deploy updated groupcloudd and groupcloud-agent binaries
+      ansible.builtin.copy:
+        src: "{{ control_plane_local_bin_dir }}/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - src: groupcloudd
+          dest: /usr/local/bin/groupcloudd
+        - src: groupcloud-agent
+          dest: /usr/local/bin/groupcloud-agent
+        - src: groupcloud-agent
+          dest: >-
+            {{ control_plane_agent_binaries_dir | default('/var/lib/groupcloudd/binaries') }}/groupcloud-agent-{{ control_plane_arch | default('x86_64') }}
+      when: control_plane_local_bin_dir | default('') | length > 0
+
+    - name: Restart groupcloudd and groupcloud-agent sequentially
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+      loop:
+        - groupcloudd
+        - groupcloud-agent
+
+    - name: Wait for groupcloudd healthz endpoint
+      ansible.builtin.uri:
+        url: "http://{{ control_plane_tailnet_ip }}:{{ control_plane_node_api_port | default(8443) }}/healthz"
+        status_code: 200
+      retries: 15
+      delay: 2
+      when: control_plane_tailnet_ip is defined

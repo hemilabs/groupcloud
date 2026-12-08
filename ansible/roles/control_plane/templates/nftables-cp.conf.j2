@@ -1,0 +1,27 @@
+#!/usr/sbin/nft -f
+# Managed by Ansible (groupcloud control_plane role).
+table inet groupcloud_filter
+delete table inet groupcloud_filter
+
+table inet groupcloud_filter {
+  chain input {
+    type filter hook input priority 10; policy drop;
+
+    iifname "lo" accept
+    ct state established,related accept
+    ip protocol icmp accept
+    ip6 nexthdr icmpv6 accept
+
+    # Tailnet and k3s CNI overlay traffic.
+    iifname "tailscale0" accept
+    iifname "cni0" accept
+    iifname "flannel.1" accept
+    iifname "flannel-wg" accept
+
+    # Direct WireGuard NAT traversal.
+    udp dport 41641 accept
+{% for rule in control_plane_extra_nft_input_rules %}
+    {{ rule }}
+{% endfor %}
+  }
+}

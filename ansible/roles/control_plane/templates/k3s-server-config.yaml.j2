@@ -1,0 +1,14 @@
+# Managed by Ansible (groupcloud control_plane role).
+node-name: "{{ inventory_hostname }}"
+node-ip: "{{ control_plane_tailnet_ip }}"
+tls-san:
+  - "{{ control_plane_tailnet_ip }}"
+  - "{{ inventory_hostname }}"
+flannel-iface: "tailscale0"
+write-kubeconfig-mode: "0600"
+{% if inventory_hostname == groups['control_plane'][0] %}
+cluster-init: true
+{% else %}
+server: "https://{{ hostvars[groups['control_plane'][0]]['control_plane_tailnet_ip'] }}:6443"
+token: "{{ hostvars[groups['control_plane'][0]]['control_plane_k3s_node_token'] }}"
+{% endif %}

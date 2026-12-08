@@ -1,0 +1,24 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Reload sshd
+  ansible.builtin.systemd_service:
+    name: ssh
+    state: reloaded
+
+- name: Restart groupcloudd
+  ansible.builtin.systemd_service:
+    name: groupcloudd
+    state: restarted
+
+- name: Restart groupcloud-agent
+  ansible.builtin.systemd_service:
+    name: groupcloud-agent
+    state: restarted
+
+- name: Reload nftables
+  ansible.builtin.command:
+    cmd: nft -f /etc/nftables.conf
+  changed_when: true

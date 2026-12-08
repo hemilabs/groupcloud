@@ -1,0 +1,17 @@
+[Unit]
+Description=groupcloud control-plane daemon (reconcilers, node API, SSH gateway)
+After=network-online.target tailscaled.service k3s.service
+Wants=network-online.target tailscaled.service k3s.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/groupcloud/groupcloudd.env
+ExecStart=/usr/local/bin/groupcloudd serve
+RuntimeDirectory=groupcloudd
+RuntimeDirectoryMode=0750
+Group=groupcloud
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
