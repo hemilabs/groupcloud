@@ -50,10 +50,14 @@ jobs:
           cd ansible
           ansible-playbook -i inventory.example.yml --syntax-check \
             playbooks/bootstrap-control-plane.yml \
-            playbooks/upgrade-control-plane.yml
-          ansible-lint \
+            playbooks/upgrade-control-plane.yml \
+            playbooks/install-maintenance.yml \
+            playbooks/restore-control-plane.yml
+          ansible-lint --profile production \
             playbooks/bootstrap-control-plane.yml \
-            playbooks/upgrade-control-plane.yml
+            playbooks/upgrade-control-plane.yml \
+            playbooks/install-maintenance.yml \
+            playbooks/restore-control-plane.yml
 
       - name: Python syntax check on test harnesses
         run: |

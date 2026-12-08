@@ -3,6 +3,8 @@
   hosts: control_plane
   become: true
   serial: 1
+  vars_files:
+    - ../versions.yml
   tasks:
     - name: Deploy updated groupcloudd and groupcloud-agent binaries
       ansible.builtin.copy:

@@ -1,0 +1,17 @@
+---
+maintenance_kured_version: "{{ control_plane_kured_version | default('1.16.0') }}"
+maintenance_kured_image: "ghcr.io/kubereboot/kured"
+maintenance_kured_namespace: "kube-system"
+maintenance_kured_manifest_dir: "/etc/groupcloud/manifests"
+
+# Safe single-node drain/reboot/uncordon defaults with a configurable maintenance window.
+maintenance_kured_reboot_sentinel: "/var/run/reboot-required"
+maintenance_kured_period: "1h"
+maintenance_kured_start_time: "03:00"
+maintenance_kured_end_time: "05:00"
+maintenance_kured_time_zone: "UTC"
+maintenance_kured_drain_grace_period: "60s"
+maintenance_kured_drain_timeout: "10m"
+maintenance_kured_concurrency: 1
+maintenance_kured_reboot_days: ""
+maintenance_kured_notify_url: ""

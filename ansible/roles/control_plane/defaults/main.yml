@@ -3,6 +3,23 @@ control_plane_cluster_name: "groupcloud"
 control_plane_site: "datacenter"
 control_plane_k3s_version: "v1.31.4+k3s1"
 control_plane_k3s_install_url: "https://get.k3s.io"
+control_plane_kured_version: "1.16.0"
+
+# Automatic k3s embedded-etcd snapshots (local by default; optional S3 target for Phase 2 Garage).
+control_plane_etcd_snapshot_cron: "0 */6 * * *"
+control_plane_etcd_snapshot_retention: 14
+control_plane_etcd_snapshot_dir: "/var/lib/rancher/k3s/server/db/snapshots"
+control_plane_etcd_s3_enabled: false
+control_plane_etcd_s3_endpoint: ""
+control_plane_etcd_s3_bucket: ""
+control_plane_etcd_s3_region: "us-east-1"
+control_plane_etcd_s3_folder: "k3s-etcd-snapshots"
+control_plane_etcd_s3_access_key: ""
+control_plane_etcd_s3_secret_key: ""
+control_plane_etcd_s3_insecure: false
+
+# Optional webhook URL notified when groupcloudd detects a degraded cluster transition.
+control_plane_alert_webhook_url: ""
 control_plane_node_api_port: 8443
 control_plane_gateway_socket: "/run/groupcloudd/gateway.sock"
 control_plane_agent_binaries_dir: "/var/lib/groupcloudd/binaries"
