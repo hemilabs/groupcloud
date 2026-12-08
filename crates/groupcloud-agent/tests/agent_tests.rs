@@ -1,0 +1,191 @@
+use std::sync::Arc;
+
+use base64::Engine;
+use chrono::{Duration, Utc};
+use groupcloud_agent::os::MockSystemBackend;
+use groupcloud_agent::reconciler::LeaseReconciler;
+use groupcloud_types::{sha256_bytes_hex, AgentLeaseSpec, AgentSyncResponse, NodeRole};
+
+fn make_ed25519_key(seed: u8) -> String {
+    let mut wire = Vec::new();
+    let alg = b"ssh-ed25519";
+    wire.extend_from_slice(&u32::try_from(alg.len()).expect("len").to_be_bytes());
+    wire.extend_from_slice(alg);
+    let key = [seed; 32];
+    wire.extend_from_slice(&u32::try_from(key.len()).expect("len").to_be_bytes());
+    wire.extend_from_slice(&key);
+    format!(
+        "ssh-ed25519 {}",
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    )
+}
+
+#[test]
+fn worker_lease_lifecycle_and_offline_expiry_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_path = tmp.path().join("leases.json");
+    let backend = Arc::new(MockSystemBackend::new());
+    let now = Utc::now();
+
+    let mut rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "100.64.0.10".to_string(),
+        cache_path.clone(),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("new reconciler");
+
+    // 1. Server delivers one active non-root lease for bob (expires in 1 hour).
+    let resp = AgentSyncResponse {
+        server_time: now,
+        role: NodeRole::Worker,
+        tailnet_ip: "100.64.0.10".to_string(),
+        desired_leases: vec![AgentLeaseSpec {
+            lease_name: "lease-bob-1".to_string(),
+            username: "bob".to_string(),
+            uid: 10_001,
+            privileged: false,
+            ssh_public_keys: vec![make_ed25519_key(2)],
+            expires_at: now + Duration::hours(1),
+        }],
+        admin_ssh_keys: vec![make_ed25519_key(1)],
+        target_agent_version: None,
+        target_agent_url: None,
+        target_agent_sha256: None,
+        target_k3s_version: None,
+    };
+    assert!(rec
+        .reconcile_from_server(&resp, now)
+        .expect("reconcile")
+        .is_none());
+
+    let snap = backend.snapshot();
+    assert!(snap.sshd_running);
+    let dropin = snap.sshd_dropin.expect("dropin");
+    assert!(dropin.contains("ListenAddress 100.64.0.10"));
+    assert!(dropin.contains("AllowUsers bob"));
+    assert_eq!(snap.users["bob"].uid, 10_001);
+    assert!(!snap.users["bob"].privileged);
+    // Worker must NOT sync CP admin keys.
+    assert_eq!(snap.cp_admin_keys, Vec::<String>::new());
+
+    // 2. Simulate agent restart while completely disconnected from the control plane.
+    drop(rec);
+    let mut rec_restarted = LeaseReconciler::new(
+        NodeRole::Worker,
+        "100.64.0.10".to_string(),
+        cache_path,
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("restarted reconciler");
+    assert_eq!(rec_restarted.active_lease_names(), vec!["lease-bob-1"]);
+
+    // Before expiry: nothing wiped.
+    let early = rec_restarted
+        .enforce_offline_expiry(now + Duration::minutes(30))
+        .expect("early check");
+    assert_eq!(early, Vec::<String>::new());
+
+    // Past expiry (still offline!): bob is wiped and worker sshd is stopped!
+    let expired = rec_restarted
+        .enforce_offline_expiry(now + Duration::hours(2))
+        .expect("expired check");
+    assert_eq!(expired, vec!["lease-bob-1"]);
+    assert_eq!(rec_restarted.cleaned_lease_names(), vec!["lease-bob-1"]);
+
+    let snap_after = backend.snapshot();
+    assert!(!snap_after.users.contains_key("bob"));
+    assert!(snap_after.removed_users.contains(&"bob".to_string()));
+    assert!(!snap_after.sshd_running);
+    assert!(snap_after.sshd_dropin.is_none());
+}
+
+#[test]
+fn control_plane_keeps_sshd_always_on_and_syncs_gc_admin_keys() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_path = tmp.path().join("leases.json");
+    let backend = Arc::new(MockSystemBackend::new());
+    let now = Utc::now();
+
+    let mut rec = LeaseReconciler::new(
+        NodeRole::ControlPlane,
+        "100.64.0.1".to_string(),
+        cache_path,
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    let admin_key = make_ed25519_key(1);
+    let resp = AgentSyncResponse {
+        server_time: now,
+        role: NodeRole::ControlPlane,
+        tailnet_ip: "100.64.0.1".to_string(),
+        desired_leases: vec![],
+        admin_ssh_keys: vec![admin_key.clone()],
+        target_agent_version: None,
+        target_agent_url: None,
+        target_agent_sha256: None,
+        target_k3s_version: None,
+    };
+    rec.reconcile_from_server(&resp, now).expect("reconcile");
+
+    let snap = backend.snapshot();
+    assert!(snap.sshd_running);
+    assert!(snap
+        .sshd_dropin
+        .expect("cp dropin")
+        .contains("AllowUsers groupcloud gc-admin"));
+    assert_eq!(snap.cp_admin_keys, vec![admin_key]);
+
+    // An empty admin key list must NOT wipe static recovery keys.
+    let empty_resp = AgentSyncResponse {
+        admin_ssh_keys: vec![],
+        ..resp
+    };
+    rec.reconcile_from_server(&empty_resp, now)
+        .expect("reconcile empty");
+    assert_eq!(backend.snapshot().cp_admin_keys.len(), 1);
+}
+
+#[test]
+fn agent_upgrade_verifies_sha256() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockSystemBackend::new());
+    let mut rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "100.64.0.10".to_string(),
+        tmp.path().join("leases.json"),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    let payload = b"new-verified-binary";
+    let sha = sha256_bytes_hex(payload);
+    let resp = AgentSyncResponse {
+        server_time: Utc::now(),
+        role: NodeRole::Worker,
+        tailnet_ip: "100.64.0.10".to_string(),
+        desired_leases: vec![],
+        admin_ssh_keys: vec![],
+        target_agent_version: Some("0.2.0".to_string()),
+        target_agent_url: Some("http://100.64.0.1:8443/agent/binary/x86_64".to_string()),
+        target_agent_sha256: Some(sha.clone()),
+        target_k3s_version: None,
+    };
+    let directive = rec
+        .reconcile_from_server(&resp, Utc::now())
+        .expect("reconcile")
+        .expect("upgrade directive");
+    assert_eq!(directive.target_version, "0.2.0");
+
+    // Corrupted binary must fail SHA-256 verification.
+    assert!(rec.apply_upgrade(b"corrupted", &directive.sha256).is_err());
+    // Matching binary succeeds.
+    rec.apply_upgrade(payload, &directive.sha256)
+        .expect("verified upgrade");
+    assert_eq!(backend.snapshot().upgraded_sha256, Some(sha));
+}
