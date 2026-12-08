@@ -1,56 +1,93 @@
-# AGENTS.md — Development Guide & Standard Process
+# AGENTS.md — development guide and standard process
 
-This document records the repository's **Standard Development Process**, architectural conventions, and operational guardrails for humans and coding agents working on `groupcloud`.
+This document records the repository's standard development process,
+architectural conventions, and operational guardrails for humans and coding
+agents working on `groupcloud`.
 
-## Standard Development Process
+## Standard development process
 
 Follow this discipline for every non-trivial change:
 
-1. **Scope & Design Upfront**
-   - Clarify ambiguous requirements and architectural trade-offs before writing code.
-   - Keep `DESIGN.md` as the source of truth for high-level architecture, invariants, and accepted trade-offs.
+1. **Scope and design upfront:**
+   - Clarify ambiguous requirements and architectural trade-offs before
+     writing code.
+   - Keep [`DESIGN.md`](DESIGN.md) as the source of truth for high-level
+     architecture, invariants, and accepted trade-offs.
 
-2. **Plan Across Logical Phases**
-   - Break work into ordered, verifiable phases where each phase delivers a cohesive, testable slice.
-   - Defer out-of-scope components behind clean trait/interface boundaries rather than hard-coding shortcuts.
+2. **Plan across logical phases:**
+   - Break work into ordered, verifiable phases where each phase delivers a
+     cohesive, testable slice.
+   - Defer out-of-scope components behind clean trait or interface boundaries
+     rather than hard-coding shortcuts.
 
-3. **Single `updates` Branch & Bisectable Commits**
-   - Commit a single sequential stream of small, logical, bisectable, testable commits on the `updates` branch. Do **not** create ad-hoc feature branches.
+3. **Single `updates` branch and bisectable commits:**
+   - Commit a single sequential stream of small, logical, bisectable, testable
+     commits on the `updates` branch. Do not create ad-hoc feature branches.
    - Never amend commits.
-   - Every commit must compile, pass all configured linters, and pass tests.
-   - Write detailed commit messages: concise first-line summary, blank line, and a thorough body covering what changed, why, key design details/edge cases, and verification performed.
+   - Ensure every commit compiles, passes all configured linters, and passes
+     tests.
+   - Write detailed commit messages: a concise first-line summary, a blank
+     line, and a thorough body covering what changed, why, key design details
+     or edge cases, and verification performed.
 
-4. **Strict Linting & Thorough Validation**
-   - Enable strict compiler/linter checks across every language in the repo:
-     - Rust: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
-     - Shell: `shellcheck` on all scripts/templates
+4. **Strict linting and thorough validation:**
+   - Enable strict compiler and linter checks across every language in the
+     repository:
+     - Rust: `cargo fmt --check`,
+       `cargo clippy --workspace --all-targets -- -D warnings`,
+       `cargo test --workspace`
+     - Shell: `shellcheck` on all scripts and templates
      - Ansible: `ansible-lint` and `ansible-playbook --syntax-check`
-     - Python3: `python3 -m py_compile` and strict typing/error handling
-   - Validate changes across all applicable test tiers (Tier 1 unit/lint, Tier 2 k3s+SSH integration, Tier 3 rootless QEMU/KVM + Headscale E2E).
+     - Python 3: `python3 -m py_compile` and strict typing and error handling
+   - Validate changes across all applicable test tiers (Tier 1 unit and lint,
+     Tier 2 `k3s` + SSH integration, Tier 3 rootless QEMU/KVM + Headscale
+     E2E).
 
-5. **Clean Up After Yourself (Code & Scripts Included)**
-   - Never leave untracked temp files, stray VMs, dangling containers, orphan background processes, or dirty working trees behind.
-   - Every script, test harness, and runtime daemon **must clean up after itself** using RAII/`Drop` (Rust), `try`/`finally` + signal handlers (Python3), or `trap` (bash).
-   - Lease teardown must work reliably even when a node is completely offline from the control plane.
+5. **Clean up after yourself:**
+   - Never leave untracked temporary files, stray VMs, dangling containers,
+     orphan background processes, or dirty working trees behind.
+   - Every script, test harness, and runtime daemon must clean up after itself
+     using RAII/`Drop` (Rust), `try`/`finally` plus signal handlers
+     (Python 3), or `trap` (bash).
+   - Lease teardown must work reliably even when a node is completely offline
+     from the control plane.
 
-6. **Pre-Push Fresh-Eyes Self-Review**
-   - Before pushing `updates` or opening a PR to `main`, review the full `main..updates` diff with fresh eyes and fix every fair finding.
-   - Only push or open PRs with explicit user approval.
-   - Never create `CHANGELOG`, `NEWS`, `HISTORY`, or release-notes files; git history is the changelog.
+6. **Pre-push fresh-eyes self-review:**
+   - Before pushing `updates` or opening a PR to `main`, review the full
+     `main..updates` diff with fresh eyes and fix every fair finding.
+   - Push or open PRs only with explicit user approval.
+   - Never create `CHANGELOG`, `NEWS`, `HISTORY`, or release-notes files; git
+     history is the changelog.
 
-## Language & Repository Conventions
+## Language and repository conventions
 
-- **Rust** for all core binaries (`groupcloud`, `groupcloudd`, `groupcloud-agent`) and shared libraries (`groupcloud-types`, `groupcloud-tailnet`).
-- **Python 3** for developer/CI orchestration and test scripts (e.g., KVM + Headscale E2E harness).
-- **Bash** only where required for POSIX/cloud-init node bootstrapping (`scripts/`), always `set -euo pipefail` and `shellcheck`-clean.
-- **Ansible** for control-plane bootstrap, host configuration, and upgrades (`ansible/`).
+- **Rust:** Core binaries (`groupcloud`, `groupcloudd`, `groupcloud-agent`)
+  and shared libraries (`groupcloud-types`, `groupcloud-tailnet`).
+- **Python 3:** Developer and CI orchestration and test scripts (for example,
+  the KVM + Headscale E2E harness).
+- **Bash:** Only where required for POSIX or cloud-init node bootstrapping
+  (`scripts/`), always `set -euo pipefail` and `shellcheck`-clean.
+- **Ansible:** Control-plane bootstrap, host configuration, and upgrades
+  (`ansible/`).
 
-## Core Security Invariants (Never Regress)
+## Core security invariants
 
-- Only ports 80/443 on designated ingress nodes face the public internet; everything else is tailnet-only.
-- Member devices reach nodes/CP over the tailnet; nodes and pods cannot open connections to member devices.
-- Workers listen on no SSH port by default; SSH runs on `<tailscale-ip>:22` only while active leases exist and only for leased accounts.
-- Control-plane nodes accept only the restricted `groupcloud` OpenSSH gateway (`AuthorizedKeysCommand` + `ForceCommand` + `restrict`) plus standing `gc-admin` recovery SSH backed by a static synced keys file (and any active leases).
-- Member pods run under Pod Security `baseline` (no `privileged`, `hostNetwork`, `hostPID`, `hostIPC`, `hostPath`) and per-member `ResourceQuota`; only admins may run privileged/host pods.
-- Expired leases leave no running processes, sudoers rules, SSH keys, accounts, or local user files on the box, even if disconnected from the control plane.
+Never regress any of these invariants:
+
+- Only ports 80 and 443 on designated ingress nodes face the public internet;
+  everything else is tailnet-only.
+- Member devices reach nodes and the control plane over the tailnet; nodes and
+  pods cannot open connections to member devices.
+- Workers listen on no SSH port by default; SSH runs on `<tailscale-ip>:22`
+  only while active leases exist and only for leased accounts.
+- Control-plane nodes accept only the restricted `groupcloud` OpenSSH gateway
+  (`AuthorizedKeysCommand` + `ForceCommand` + `restrict`) plus standing
+  `gc-admin` recovery SSH backed by a static synced keys file (and any active
+  leases).
+- Member pods run under Pod Security `baseline` (no `privileged`,
+  `hostNetwork`, `hostPID`, `hostIPC`, or `hostPath`) and per-member
+  `ResourceQuota`; only admins may run privileged or host-scoped pods.
+- Expired leases leave no running processes, sudoers rules, SSH keys,
+  accounts, or local user files on the box, even if disconnected from the
+  control plane.
 - Member revocation terminates access, leases, and workloads immediately.
