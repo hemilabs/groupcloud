@@ -44,7 +44,7 @@ also serves as a schedulable worker by default.
 # 1. Generate a secret-free Stage-1 cloud-init zipfile (interactive or via flags)
 gcl clu init
 
-# 2. Reinstall Ubuntu LTS (24.04/26.04) or Debian 12 at your provider,
+# 2. Reinstall Debian 12 or Ubuntu 22.04/24.04/26.04 LTS at your provider,
 #    pasting your SSH public key and `cloud-init.sh` from `groupcloud-clu-init.zip`.
 #    (`cloud-init.sh` contains no secrets.)
 

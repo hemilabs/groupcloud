@@ -67,14 +67,10 @@ gcl kubeconfig --proxy-addr 127.0.0.1:16443 \
 
 ### Run batch jobs
 
-Create a one-off job or apply a `Job` manifest (see the
+Apply a `Job` manifest with explicit CPU and memory requests and limits (see
+the
 [Kubernetes Jobs](https://kubernetes.io/docs/concepts/workloads/controllers/job/)
 documentation for full spec options):
-
-```bash
-kubectl create job hello-batch --image=ubuntu:24.04 -- \
-  bash -c 'echo "host=$(hostname)"; sleep 5; echo "done"'
-```
 
 ```yaml
 apiVersion: batch/v1
@@ -122,8 +118,37 @@ Deploy and manage long-running services with `Deployment` and `Service` objects
 (see
 [Kubernetes Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/)):
 
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:stable
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+```
+
 ```bash
-kubectl create deployment web --image=nginx:stable --replicas=2
+kubectl apply -f web.yaml
 kubectl expose deployment web --port=80 --target-port=80
 kubectl rollout status deployment/web
 kubectl logs -f deployment/web
