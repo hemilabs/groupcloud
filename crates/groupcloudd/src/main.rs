@@ -303,20 +303,23 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     service.ensure_crds().await?;
 
     if let Some(ref admin_user) = args.bootstrap_admin {
-        let key = if let Some(ref k) = args.bootstrap_admin_key {
-            k.clone()
+        let keys: Vec<String> = if let Some(ref k) = args.bootstrap_admin_key {
+            vec![k.clone()]
         } else if let Some(ref f) = args.bootstrap_admin_key_file {
             std::fs::read_to_string(f)
                 .with_context(|| format!("reading bootstrap admin key {}", f.display()))?
-                .trim()
-                .to_string()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_string)
+                .collect()
         } else {
             anyhow::bail!(
                 "--bootstrap-admin requires --bootstrap-admin-key or --bootstrap-admin-key-file"
             );
         };
         service
-            .ensure_bootstrap_admin(admin_user, vec![key], args.bootstrap_admin_email.clone())
+            .ensure_bootstrap_admin(admin_user, keys, args.bootstrap_admin_email.clone())
             .await?;
     }
 

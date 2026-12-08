@@ -194,6 +194,7 @@ impl GroupcloudService {
                 site: site.to_string(),
                 region,
                 role: NodeRole::ControlPlane,
+                arch: Some(std::env::consts::ARCH.to_string()),
                 tailnet_ip: tailnet_ip.to_string(),
                 tailnet_device_id: None,
                 agent_token_hash: sha256_hex(agent_token),
@@ -655,6 +656,7 @@ impl GroupcloudService {
                 site: token.spec.site.clone(),
                 region: token.spec.region.clone(),
                 role: NodeRole::Worker,
+                arch: Some(arch.to_string()),
                 tailnet_ip: req.tailnet_ip,
                 tailnet_device_id: req.tailnet_device_id,
                 agent_token_hash,
@@ -812,9 +814,10 @@ impl GroupcloudService {
         }
 
         let (target_agent_url, target_agent_sha256) = if node.spec.target_agent_version.is_some() {
-            if let Ok((_, sha)) = self.read_agent_binary_info("x86_64") {
+            let arch = node.spec.arch.as_deref().unwrap_or("x86_64");
+            if let Ok((_, sha)) = self.read_agent_binary_info(arch) {
                 let base = self.config.enroll_base_url.trim_end_matches('/');
-                (Some(format!("{base}/agent/binary/x86_64")), Some(sha))
+                (Some(format!("{base}/agent/binary/{arch}")), Some(sha))
             } else {
                 (None, None)
             }
