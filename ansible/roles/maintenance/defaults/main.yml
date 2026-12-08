@@ -1,5 +1,5 @@
 ---
-maintenance_kured_version: "{{ control_plane_kured_version | default('1.16.0') }}"
+maintenance_kured_version: "{{ control_plane_kured_version | default('latest') }}"
 maintenance_kured_image: "ghcr.io/kubereboot/kured"
 maintenance_kured_namespace: "kube-system"
 maintenance_kured_manifest_dir: "/etc/groupcloud/manifests"

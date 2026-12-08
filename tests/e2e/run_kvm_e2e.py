@@ -519,7 +519,7 @@ def main() -> int:
         log("Building workspace binaries...")
         run_cmd(["cargo", "build", "--workspace"], env={"CARGO_TERM_COLOR": "never"})
         bin_dir = REPO_ROOT / "target" / "debug"
-        groupcloud_bin = bin_dir / "groupcloud"
+        groupcloud_bin = bin_dir / "gcl"
 
         base_img = ensure_base_image()
         tmp = cleanup.register_tempdir(Path(tempfile.mkdtemp(prefix="groupcloud-e2e-")))

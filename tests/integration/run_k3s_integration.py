@@ -230,7 +230,7 @@ def main() -> int:
         run_cmd(["cargo", "build", "--workspace"], env={"CARGO_TERM_COLOR": "never"})
         bin_dir = REPO_ROOT / "target" / "debug"
         groupcloudd_bin = bin_dir / "groupcloudd"
-        groupcloud_bin = bin_dir / "groupcloud"
+        groupcloud_bin = bin_dir / "gcl"
         agent_bin = bin_dir / "groupcloud-agent"
         for b in (groupcloudd_bin, groupcloud_bin, agent_bin):
             assert b.is_file(), f"missing binary {b}"

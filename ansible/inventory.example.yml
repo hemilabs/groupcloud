@@ -5,7 +5,7 @@ all:
   vars:
     control_plane_cluster_name: "my-groupcloud"
     control_plane_site: "hetzner-fsn1"
-    # Pinned k3s, kured, and etcd snapshot defaults live in ansible/versions.yml.
+    # Floating channel defaults and etcd snapshot settings live in ansible/versions.yml.
     # Optional degraded-cluster alert webhook:
     # control_plane_alert_webhook_url: "https://hooks.example.com/groupcloud"
     control_plane_bootstrap_admin: "alice"
@@ -13,13 +13,17 @@ all:
     control_plane_bootstrap_admin_keys:
       - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyReplaceMe alice@laptop"
     # Tailnet provider: "tailscale" (production SaaS) or "headscale" (local/CI E2E).
+    # Use a dedicated tailnet (or set control_plane_unmanaged_tailnet: true) because
+    # groupcloudd reconciles the tailnet ACL policy. The auth key MUST carry tag:groupcloud-cp
+    # when ACL management is enabled.
     control_plane_tailnet_provider: "tailscale"
     control_plane_tailscale_tailnet: "example.ts.net"
     # Provide secrets via ansible-vault or --extra-vars:
     # control_plane_tailscale_auth_key: "tskey-auth-..."
     # control_plane_tailscale_client_id: "..."
     # control_plane_tailscale_client_secret: "..."
-    # Path on the Ansible controller containing built Linux binaries:
+    # Leave control_plane_local_bin_dir unset to fetch verified latest release binaries
+    # from GitHub Releases, or point to a local build dir (e.g. "../target/release"):
     # control_plane_local_bin_dir: "../target/release"
 
   children:
@@ -27,11 +31,11 @@ all:
       hosts:
         cp-1:
           ansible_host: 203.0.113.10
-          ansible_user: root
+          ansible_user: ubuntu
         # Add cp-2 and cp-3 for a 3-node HA embedded-etcd control plane:
         # cp-2:
         #   ansible_host: 203.0.113.11
-        #   ansible_user: root
+        #   ansible_user: ubuntu
         # cp-3:
         #   ansible_host: 203.0.113.12
-        #   ansible_user: root
+        #   ansible_user: ubuntu

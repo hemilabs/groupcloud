@@ -11,11 +11,7 @@ use groupcloud::proxy::run_ssh_k8s_proxy;
 use groupcloud::ssh::send_gateway_rpc;
 
 #[derive(Debug, Parser)]
-#[command(
-    name = "groupcloud",
-    version,
-    about = "groupcloud member and admin CLI"
-)]
+#[command(name = "gcl", version, about = "groupcloud member and admin CLI")]
 struct Cli {
     /// Path to CLI config JSON (defaults to ~/.config/groupcloud/config.json).
     #[arg(long, env = "GROUPCLOUD_CONFIG", global = true)]
@@ -312,7 +308,7 @@ async fn main() -> Result<()> {
                 println!("Saved config to {}", cfg_path.display());
                 println!("Wrote kubeconfig to {}", kc_path.display());
                 println!(
-                    "Run `groupcloud proxy` and set `export KUBECONFIG={}` to use kubectl/helm.",
+                    "Run `gcl proxy` and set `export KUBECONFIG={}` to use kubectl/helm.",
                     kc_path.display()
                 );
             }
