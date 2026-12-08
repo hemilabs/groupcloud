@@ -44,4 +44,6 @@ subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 tracing = "0.1"
+uuid = { version = "1.12", features = ["v4"] }
 groupcloud-types = { path = "crates/groupcloud-types" }
+groupcloud-tailnet = { path = "crates/groupcloud-tailnet" }
