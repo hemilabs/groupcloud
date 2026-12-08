@@ -436,7 +436,7 @@ impl GroupcloudService {
                 "at least one SSH public key is required".to_string(),
             ));
         }
-        let mut normalized_keys = Vec::with_capacity(ssh_public_keys.len());
+        let mut normalized_keys = Vec::new();
         for raw in &ssh_public_keys {
             let norm = validate_ssh_public_key(raw)
                 .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
