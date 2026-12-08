@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+# groupcloud Stage-2 control-plane finish script.
+# Executed over SSH by `gcl clu finish` in two phases:
+#   1) configure: joins tailnet, installs k3s + groupcloudd + groupcloud-agent,
+#      enables groupcloud/gc-admin SSH while keeping bootstrap SSH reachable.
+#   2) lockdown: called ONLY after `gcl` verifies tailnet connectivity from the
+#      operator's laptop; restricts sshd to tailnet IP, loads drop-all nftables,
+#      and locks vendor accounts.
+#
+# Configuration JSON (including secrets) is read from stdin so secrets never
+# appear in argv or process listings.
+set -euo pipefail
+
+PHASE="${1:-}"
+if [[ "${PHASE}" != "configure" && "${PHASE}" != "lockdown" ]]; then
+  printf '[groupcloud-finish] ERROR: usage: %s <configure|lockdown>\n' "$0" >&2
+  exit 2
+fi
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  printf '[groupcloud-finish] ERROR: must run as root (via sudo)\n' >&2
+  exit 1
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+
+TMPDIR_GC="$(mktemp -d /tmp/groupcloud-finish.XXXXXX)"
+chmod 0700 "${TMPDIR_GC}"
+cleanup() {
+  rm -rf "${TMPDIR_GC}"
+}
+trap cleanup EXIT
+
+log() {
+  printf '[groupcloud-finish] %s\n' "$*" >&2
+}
+
+CFG_FILE="${TMPDIR_GC}/config.json"
+cat >"${CFG_FILE}"
+chmod 0600 "${CFG_FILE}"
+
+# Ensure jq and base packages exist even if Stage-1 cloud-init was skipped.
+ensure_base_packages() {
+  if [[ -f /var/lib/groupcloud/stage1-prep.done ]] \
+    && command -v jq >/dev/null 2>&1 \
+    && command -v curl >/dev/null 2>&1 \
+    && command -v nft >/dev/null 2>&1 \
+    && command -v tailscale >/dev/null 2>&1; then
+    return 0
+  fi
+
+  log "Stage-1 prep not detected; installing base packages and Tailscale"
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends \
+    ca-certificates curl jq nftables openssh-server sudo unattended-upgrades apt-listchanges >/dev/null
+
+  cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+  systemctl enable --now unattended-upgrades 2>/dev/null || true
+
+  if ! command -v tailscale >/dev/null 2>&1; then
+    curl -fsSL https://tailscale.com/install.sh | sh
+  fi
+  systemctl enable --now tailscaled
+}
+
+transition_sshd_service() {
+  # On Ubuntu 24.04+ (systemd 255+), enabling ssh.service while ssh.service is
+  # running creates Alias=sshd.service during daemon-reload and can orphan sshd.
+  # Perform the ssh.socket -> standalone enabled ssh.service transition atomically.
+  mkdir -p /run/sshd
+  chmod 0755 /run/sshd
+  /usr/sbin/sshd -t
+
+  if systemctl is-active --quiet ssh.socket 2>/dev/null \
+    || systemctl is-enabled --quiet ssh.socket 2>/dev/null \
+    || ! systemctl is-enabled --quiet ssh.service 2>/dev/null \
+    || ! systemctl is-active --quiet ssh.service 2>/dev/null; then
+    systemctl disable --now ssh.socket 2>/dev/null || true
+    systemctl stop ssh.service 2>/dev/null || true
+    systemctl kill --kill-who=all --signal=SIGTERM ssh.service 2>/dev/null || true
+    systemctl reset-failed ssh.service 2>/dev/null || true
+    systemctl enable ssh.service
+    systemctl daemon-reload
+    /usr/sbin/sshd -t
+    systemctl start ssh.service
+  else
+    systemctl restart ssh.service
+  fi
+}
+
+cfg_str() {
+  jq -r "$1 // \"\"" "${CFG_FILE}"
+}
+
+cfg_bool() {
+  jq -r "if ($1) then \"true\" else \"false\" end" "${CFG_FILE}"
+}
+
+ensure_base_packages
+
+RAW_ARCH="$(uname -m)"
+case "${RAW_ARCH}" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *) log "ERROR: unsupported architecture ${RAW_ARCH}"; exit 1 ;;
+esac
+
+if [[ "${PHASE}" == "configure" ]]; then
+  CLUSTER_NAME="$(cfg_str '.cluster_name')"
+  SITE="$(cfg_str '.site')"
+  NODE_NAME="$(cfg_str '.node_name')"
+  BOOTSTRAP_USER="$(cfg_str '.bootstrap_ssh_user')"
+  BOOTSTRAP_ADMIN="$(cfg_str '.bootstrap_admin')"
+  BOOTSTRAP_ADMIN_EMAIL="$(cfg_str '.bootstrap_admin_email')"
+  K3S_INSTALL_URL="$(cfg_str '.k3s_install_url')"
+  K3S_VERSION="$(cfg_str '.k3s_version')"
+  RELEASE_BASE_URL="$(cfg_str '.release_base_url')"
+  NODE_API_PORT="$(jq -r '.node_api_port // 8443' "${CFG_FILE}")"
+  GATEWAY_SOCKET="$(cfg_str '.gateway_socket')"
+  AGENT_BINARIES_DIR="$(cfg_str '.agent_binaries_dir')"
+  ETCD_SNAPSHOT_CRON="$(cfg_str '.etcd_snapshot_cron')"
+  ETCD_SNAPSHOT_RETENTION="$(jq -r '.etcd_snapshot_retention // 14' "${CFG_FILE}")"
+  ALERT_WEBHOOK_URL="$(cfg_str '.alert_webhook_url')"
+  RECONCILE_INTERVAL_SECS="$(jq -r '.reconcile_interval_secs // 10' "${CFG_FILE}")"
+  VANISH_GRACE_SECS="$(jq -r '.vanish_grace_secs // 86400' "${CFG_FILE}")"
+  MAX_LEASE_DAYS="$(jq -r '.max_lease_days // 30' "${CFG_FILE}")"
+
+  TAILNET_PROVIDER="$(cfg_str '.tailnet_provider')"
+  UNMANAGED_TAILNET="$(cfg_bool '.unmanaged_tailnet')"
+  TAILNET_AUTH_KEY="$(cfg_str '.tailnet_auth_key')"
+  TAILNET_LOGIN_SERVER="$(cfg_str '.tailnet_login_server')"
+  TAILSCALE_TAILNET="$(cfg_str '.tailscale_tailnet')"
+  TAILSCALE_CLIENT_ID="$(cfg_str '.tailscale_client_id')"
+  TAILSCALE_CLIENT_SECRET="$(cfg_str '.tailscale_client_secret')"
+  HEADSCALE_API_BASE="$(cfg_str '.headscale_api_base')"
+  HEADSCALE_API_KEY="$(cfg_str '.headscale_api_key')"
+  HEADSCALE_USER="$(cfg_str '.headscale_user')"
+
+  GATEWAY_SOCKET="${GATEWAY_SOCKET:-/run/groupcloudd/gateway.sock}"
+  AGENT_BINARIES_DIR="${AGENT_BINARIES_DIR:-/var/lib/groupcloudd/binaries}"
+  K3S_INSTALL_URL="${K3S_INSTALL_URL:-https://get.k3s.io}"
+  ETCD_SNAPSHOT_CRON="${ETCD_SNAPSHOT_CRON:-0 */6 * * *}"
+
+  mkdir -p \
+    /etc/groupcloud \
+    /var/lib/groupcloud \
+    /var/lib/groupcloud/scratch \
+    "${AGENT_BINARIES_DIR}" \
+    /etc/ssh/groupcloud_keys \
+    /etc/rancher/k3s
+  chmod 0700 /etc/groupcloud
+
+  log "Step 1/7: Verifying groupcloudd and groupcloud-agent binaries"
+  if [[ ! -x /usr/local/bin/groupcloudd ]] || [[ ! -x /usr/local/bin/groupcloud-agent ]]; then
+    if [[ -z "${RELEASE_BASE_URL}" ]]; then
+      log "ERROR: groupcloudd/groupcloud-agent binaries missing and release_base_url is empty"
+      exit 1
+    fi
+    log "Downloading SHA-256-verified release binaries from ${RELEASE_BASE_URL}"
+    curl -fsSL "${RELEASE_BASE_URL%/}/SHA256SUMS" -o "${TMPDIR_GC}/SHA256SUMS"
+    for bin in groupcloudd groupcloud-agent; do
+      asset="${bin}-linux-${ARCH}"
+      curl -fsSL "${RELEASE_BASE_URL%/}/${asset}" -o "${TMPDIR_GC}/${asset}"
+      (cd "${TMPDIR_GC}" && grep " ${asset}$" SHA256SUMS | sha256sum -c -)
+    done
+    install -m 0755 -o root -g root "${TMPDIR_GC}/groupcloudd-linux-${ARCH}" /usr/local/bin/groupcloudd
+    install -m 0755 -o root -g root "${TMPDIR_GC}/groupcloud-agent-linux-${ARCH}" /usr/local/bin/groupcloud-agent
+  fi
+  install -m 0755 -o root -g root /usr/local/bin/groupcloud-agent \
+    "${AGENT_BINARIES_DIR}/groupcloud-agent-${ARCH}"
+
+  log "Step 2/7: Joining tailnet"
+  systemctl enable --now tailscaled
+  TAILNET_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+  if [[ -z "${TAILNET_IP}" ]]; then
+    if [[ -z "${TAILNET_AUTH_KEY}" ]]; then
+      log "ERROR: node is not on tailnet and no tailnet_auth_key was provided"
+      exit 1
+    fi
+    TS_ARGS=(--authkey="${TAILNET_AUTH_KEY}" --accept-routes=false --ssh=false --hostname="${NODE_NAME}")
+    if [[ -n "${TAILNET_LOGIN_SERVER}" ]]; then
+      TS_ARGS+=(--login-server="${TAILNET_LOGIN_SERVER}")
+    fi
+    tailscale up "${TS_ARGS[@]}"
+    for _ in $(seq 1 30); do
+      TAILNET_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+      if [[ -n "${TAILNET_IP}" ]]; then
+        break
+      fi
+      sleep 1
+    done
+  fi
+  if [[ -z "${TAILNET_IP}" ]]; then
+    log "ERROR: failed to obtain tailnet IPv4 address"
+    exit 1
+  fi
+  log "Control plane joined tailnet at ${TAILNET_IP}"
+
+  log "Step 3/7: Creating groupcloud gateway and gc-admin recovery accounts"
+  if ! id -u groupcloud >/dev/null 2>&1; then
+    useradd --system --home-dir / --no-create-home --shell /bin/sh groupcloud
+  fi
+  if ! id -u gc-admin >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash gc-admin
+  fi
+  printf 'gc-admin ALL=(ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/groupcloud-gc-admin
+  chmod 0440 /etc/sudoers.d/groupcloud-gc-admin
+  visudo -cf /etc/sudoers.d/groupcloud-gc-admin >/dev/null
+
+  jq -r '.bootstrap_admin_keys[]' "${CFG_FILE}" >/etc/ssh/groupcloud_admin_keys
+  chmod 0644 /etc/ssh/groupcloud_admin_keys
+  chown root:root /etc/ssh/groupcloud_admin_keys
+
+  log "Step 4/7: Configuring and starting k3s server (embedded etcd, schedulable worker)"
+  hostnamectl set-hostname "${NODE_NAME}" 2>/dev/null || hostname "${NODE_NAME}" || true
+  cat >/etc/rancher/k3s/config.yaml <<EOF
+# Managed by gcl clu finish.
+node-name: "${NODE_NAME}"
+node-ip: "${TAILNET_IP}"
+tls-san:
+  - "${TAILNET_IP}"
+  - "${NODE_NAME}"
+flannel-iface: "tailscale0"
+write-kubeconfig-mode: "0600"
+etcd-snapshot-schedule-cron: "${ETCD_SNAPSHOT_CRON}"
+etcd-snapshot-retention: ${ETCD_SNAPSHOT_RETENTION}
+cluster-init: true
+EOF
+  chmod 0600 /etc/rancher/k3s/config.yaml
+
+  if ! command -v k3s >/dev/null 2>&1; then
+    if [[ -n "${K3S_VERSION}" ]]; then
+      curl -fsSL "${K3S_INSTALL_URL}" | INSTALL_K3S_VERSION="${K3S_VERSION}" INSTALL_K3S_EXEC="server" sh -
+    else
+      curl -fsSL "${K3S_INSTALL_URL}" | INSTALL_K3S_EXEC="server" sh -
+    fi
+  fi
+  systemctl enable --now k3s
+
+  for _ in $(seq 1 120); do
+    if [[ -s /etc/rancher/k3s/k3s.yaml && -s /var/lib/rancher/k3s/server/node-token ]]; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ ! -s /etc/rancher/k3s/k3s.yaml || ! -s /var/lib/rancher/k3s/server/node-token ]]; then
+    log "ERROR: timed out waiting for k3s kubeconfig and node-token"
+    exit 1
+  fi
+
+  log "Step 5/7: Installing groupcloudd and groupcloud-agent systemd units"
+  if [[ ! -s /etc/groupcloud/cp-agent-token ]]; then
+    od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >/etc/groupcloud/cp-agent-token
+    chmod 0600 /etc/groupcloud/cp-agent-token
+  fi
+  CP_AGENT_TOKEN="$(cat /etc/groupcloud/cp-agent-token)"
+
+  {
+    printf '# Managed by gcl clu finish. Mode 0600 root:root.\n'
+    printf 'GROUPCLOUD_CLUSTER_NAME=%s\n' "${CLUSTER_NAME}"
+    printf 'GROUPCLOUD_NODE_LISTEN=%s:%s\n' "${TAILNET_IP}" "${NODE_API_PORT}"
+    printf 'GROUPCLOUD_GATEWAY_SOCKET=%s\n' "${GATEWAY_SOCKET}"
+    printf 'GROUPCLOUD_GATEWAY_SOCKET_MODE=0660\n'
+    printf 'GROUPCLOUD_BRIDGE_BIN=/usr/local/bin/groupcloudd\n'
+    printf 'GROUPCLOUD_ENROLL_URL=http://%s:%s\n' "${TAILNET_IP}" "${NODE_API_PORT}"
+    printf 'GROUPCLOUD_K3S_URL=https://%s:6443\n' "${TAILNET_IP}"
+    printf 'GROUPCLOUD_K3S_TOKEN_FILE=/var/lib/rancher/k3s/server/node-token\n'
+    printf 'GROUPCLOUD_K3S_INSTALL_URL=%s\n' "${K3S_INSTALL_URL}"
+    printf 'KUBECONFIG=/etc/rancher/k3s/k3s.yaml\n'
+    printf 'GROUPCLOUD_AGENT_BINARIES_DIR=%s\n' "${AGENT_BINARIES_DIR}"
+    printf 'GROUPCLOUD_TAILNET_PROVIDER=%s\n' "${TAILNET_PROVIDER}"
+    printf 'GROUPCLOUD_UNMANAGED_TAILNET=%s\n' "${UNMANAGED_TAILNET}"
+    if [[ "${TAILNET_PROVIDER}" == "tailscale" ]]; then
+      printf 'GROUPCLOUD_TAILSCALE_TAILNET=%s\n' "${TAILSCALE_TAILNET}"
+      printf 'GROUPCLOUD_TAILSCALE_CLIENT_ID=%s\n' "${TAILSCALE_CLIENT_ID}"
+      printf 'GROUPCLOUD_TAILSCALE_CLIENT_SECRET=%s\n' "${TAILSCALE_CLIENT_SECRET}"
+    fi
+    if [[ "${TAILNET_PROVIDER}" == "headscale" ]]; then
+      printf 'GROUPCLOUD_HEADSCALE_API_BASE=%s\n' "${HEADSCALE_API_BASE}"
+      printf 'GROUPCLOUD_HEADSCALE_LOGIN_SERVER=%s\n' "${TAILNET_LOGIN_SERVER}"
+      printf 'GROUPCLOUD_HEADSCALE_API_KEY=%s\n' "${HEADSCALE_API_KEY}"
+      printf 'GROUPCLOUD_HEADSCALE_USER=%s\n' "${HEADSCALE_USER}"
+    fi
+    printf 'GROUPCLOUD_BOOTSTRAP_ADMIN=%s\n' "${BOOTSTRAP_ADMIN}"
+    printf 'GROUPCLOUD_BOOTSTRAP_ADMIN_KEY_FILE=/etc/ssh/groupcloud_admin_keys\n'
+    if [[ -n "${BOOTSTRAP_ADMIN_EMAIL}" ]]; then
+      printf 'GROUPCLOUD_BOOTSTRAP_ADMIN_EMAIL=%s\n' "${BOOTSTRAP_ADMIN_EMAIL}"
+    fi
+    printf 'GROUPCLOUD_CP_NODE_NAME=%s\n' "${NODE_NAME}"
+    printf 'GROUPCLOUD_CP_SITE=%s\n' "${SITE}"
+    printf 'GROUPCLOUD_CP_TAILNET_IP=%s\n' "${TAILNET_IP}"
+    printf 'GROUPCLOUD_CP_AGENT_TOKEN=%s\n' "${CP_AGENT_TOKEN}"
+    printf 'GROUPCLOUD_RECONCILE_INTERVAL_SECS=%s\n' "${RECONCILE_INTERVAL_SECS}"
+    printf 'GROUPCLOUD_VANISH_GRACE_SECS=%s\n' "${VANISH_GRACE_SECS}"
+    printf 'GROUPCLOUD_MAX_LEASE_DAYS=%s\n' "${MAX_LEASE_DAYS}"
+    if [[ -n "${ALERT_WEBHOOK_URL}" ]]; then
+      printf 'GROUPCLOUD_ALERT_WEBHOOK_URL=%s\n' "${ALERT_WEBHOOK_URL}"
+    fi
+  } >/etc/groupcloud/groupcloudd.env
+  chmod 0600 /etc/groupcloud/groupcloudd.env
+
+  cat >/etc/systemd/system/groupcloudd.service <<'EOF'
+[Unit]
+Description=groupcloud control-plane daemon (SSH gateway and reconciler)
+After=network-online.target tailscaled.service k3s.service
+Wants=network-online.target tailscaled.service k3s.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/groupcloud/groupcloudd.env
+RuntimeDirectory=groupcloudd
+RuntimeDirectoryMode=0750
+Group=groupcloud
+ExecStart=/usr/local/bin/groupcloudd serve
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  jq -nc \
+    --arg node_name "${NODE_NAME}" \
+    --arg control_plane_url "http://${TAILNET_IP}:${NODE_API_PORT}" \
+    --arg agent_token "${CP_AGENT_TOKEN}" \
+    --arg tailnet_ip "${TAILNET_IP}" \
+    '{node_name: $node_name, role: "control-plane", control_plane_url: $control_plane_url, agent_token: $agent_token, tailnet_ip: $tailnet_ip}' \
+    >/etc/groupcloud/agent.json
+  chmod 0600 /etc/groupcloud/agent.json
+
+  cat >/etc/systemd/system/groupcloud-agent.service <<'EOF'
+[Unit]
+Description=groupcloud per-node lease and upgrade agent
+After=network-online.target tailscaled.service groupcloudd.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/groupcloud-agent --config /etc/groupcloud/agent.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable groupcloudd groupcloud-agent
+  systemctl restart groupcloudd
+
+  log "Step 6/7: Waiting for groupcloudd gateway socket (${GATEWAY_SOCKET})"
+  for _ in $(seq 1 60); do
+    if [[ -S "${GATEWAY_SOCKET}" ]]; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ ! -S "${GATEWAY_SOCKET}" ]]; then
+    log "ERROR: timed out waiting for ${GATEWAY_SOCKET}"
+    journalctl -u groupcloudd -n 40 --no-pager >&2 || true
+    exit 1
+  fi
+
+  log "Step 7/7: Enabling groupcloud/gc-admin SSH (keeping bootstrap SSH open until tailnet check passes)"
+  PERMIT_ROOT="no"
+  if [[ "${BOOTSTRAP_USER}" == "root" ]]; then
+    PERMIT_ROOT="prohibit-password"
+  fi
+  cat >/etc/ssh/sshd_config.d/10-groupcloud-cp.conf <<EOF
+# Temporary Stage-2A config (public SSH stays open until tailnet verification passes).
+PermitRootLogin ${PERMIT_ROOT}
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+ChallengeResponseAuthentication no
+X11Forwarding no
+EOF
+
+  ALLOW_USERS="groupcloud gc-admin"
+  if [[ -n "${BOOTSTRAP_USER}" && "${BOOTSTRAP_USER}" != "groupcloud" && "${BOOTSTRAP_USER}" != "gc-admin" ]]; then
+    ALLOW_USERS="${ALLOW_USERS} ${BOOTSTRAP_USER}"
+  fi
+  cat >/etc/ssh/sshd_config.d/20-groupcloud-leases.conf <<EOF
+# Temporary Stage-2A AllowUsers (locked down in Stage-2B).
+AllowUsers ${ALLOW_USERS}
+EOF
+
+  cat >/etc/ssh/sshd_config.d/95-groupcloud-cp-match.conf <<EOF
+# Managed by gcl clu finish. Match blocks must appear after global directives.
+Match User gc-admin
+    AuthorizedKeysFile /etc/ssh/groupcloud_admin_keys
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    PermitTunnel no
+    X11Forwarding no
+
+Match User groupcloud
+    AuthorizedKeysFile none
+    AuthorizedKeysCommand /usr/local/bin/groupcloudd auth-keys --socket ${GATEWAY_SOCKET} %u
+    AuthorizedKeysCommandUser groupcloud
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    PermitTunnel no
+    PermitTTY no
+    X11Forwarding no
+    ForceCommand /usr/local/bin/groupcloudd bridge --socket ${GATEWAY_SOCKET}
+EOF
+
+  transition_sshd_service
+
+  printf 'GROUPCLOUD_CONFIGURE_RESULT=%s\n' \
+    "$(jq -nc --arg tailnet_ip "${TAILNET_IP}" --arg node_name "${NODE_NAME}" '{tailnet_ip: $tailnet_ip, node_name: $node_name}')"
+  exit 0
+fi
+
+# PHASE == "lockdown"
+log "Applying final control-plane lockdown (tailnet-only sshd, nftables drop-all, lock vendor accounts)"
+TAILNET_IP="$(cfg_str '.tailnet_ip')"
+if [[ -z "${TAILNET_IP}" ]]; then
+  TAILNET_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+fi
+if [[ -z "${TAILNET_IP}" ]]; then
+  log "ERROR: cannot lock down without a tailnet IPv4 address"
+  exit 1
+fi
+LOCK_VENDOR_ACCOUNTS="$(cfg_bool '.lock_vendor_accounts')"
+
+rm -f /etc/ssh/sshd_config.d/05-groupcloud-prep.conf
+
+{
+  printf '# Managed by gcl clu finish. Global directives only.\n'
+  printf 'ListenAddress %s\n' "${TAILNET_IP}"
+  jq -r '.extra_ssh_listen_addresses[]? // empty' "${CFG_FILE}" | while IFS= read -r addr; do
+    [[ -n "${addr}" ]] && printf 'ListenAddress %s\n' "${addr}"
+  done
+  printf '\n'
+  printf 'PermitRootLogin no\n'
+  printf 'PasswordAuthentication no\n'
+  printf 'KbdInteractiveAuthentication no\n'
+  printf 'PubkeyAuthentication yes\n'
+  printf 'ChallengeResponseAuthentication no\n'
+  printf 'X11Forwarding no\n'
+} >/etc/ssh/sshd_config.d/10-groupcloud-cp.conf
+
+cat >/etc/ssh/sshd_config.d/20-groupcloud-leases.conf <<'EOF'
+# Managed by groupcloud-agent. Do not edit.
+AllowUsers groupcloud gc-admin
+EOF
+
+transition_sshd_service
+
+{
+  cat <<'EOF'
+#!/usr/sbin/nft -f
+# Managed by gcl clu finish.
+table inet groupcloud_filter
+delete table inet groupcloud_filter
+
+table inet groupcloud_filter {
+  chain input {
+    type filter hook input priority 10; policy drop;
+
+    iifname "lo" accept
+    ct state established,related accept
+    ip protocol icmp accept
+    ip6 nexthdr icmpv6 accept
+
+    # Tailnet and k3s CNI overlay traffic.
+    iifname "tailscale0" accept
+    iifname "cni0" accept
+    iifname "flannel.1" accept
+    iifname "flannel-wg" accept
+
+    # Direct WireGuard NAT traversal.
+    udp dport 41641 accept
+EOF
+  jq -r '.extra_nft_input_rules[]? // empty' "${CFG_FILE}" | while IFS= read -r rule; do
+    [[ -n "${rule}" ]] && printf '    %s\n' "${rule}"
+  done
+  printf '  }\n}\n'
+} >/etc/nftables.conf
+nft -f /etc/nftables.conf
+systemctl enable --now nftables 2>/dev/null || true
+
+if [[ "${LOCK_VENDOR_ACCOUNTS}" == "true" ]]; then
+  for vendor_user in ubuntu debian cloud-user ec2-user; do
+    if id "${vendor_user}" >/dev/null 2>&1; then
+      passwd -l "${vendor_user}" >/dev/null 2>&1 || true
+      usermod -s /usr/sbin/nologin "${vendor_user}" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+
+systemctl enable --now groupcloud-agent
+log "Control-plane lockdown complete on ${TAILNET_IP}"

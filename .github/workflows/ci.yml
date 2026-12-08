@@ -41,8 +41,8 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Shellcheck join script template
-        run: shellcheck scripts/join.sh.tmpl
+      - name: Shellcheck bootstrap and join script templates
+        run: shellcheck scripts/join.sh.tmpl scripts/cp-prep.sh.tmpl scripts/cp-finish.sh.tmpl
 
       - name: Ansible syntax check and ansible-lint
         run: |

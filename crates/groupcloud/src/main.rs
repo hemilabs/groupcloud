@@ -9,6 +9,7 @@ use groupcloud_types::{
 use groupcloud::config::CliConfig;
 use groupcloud::proxy::run_ssh_k8s_proxy;
 use groupcloud::ssh::send_gateway_rpc;
+use groupcloud::zipfile::{write_zip_file, ZipEntry};
 
 #[derive(Debug, Parser)]
 #[command(name = "gcl", version, about = "groupcloud member and admin CLI")]
@@ -126,10 +127,11 @@ enum MemberCmd {
 
 #[derive(Debug, Subcommand)]
 enum NodeCmd {
-    /// Mint a single-use, short-lived cloud-init join snippet for a new worker.
-    Join {
-        /// Declared site (e.g., `hetzner-fsn1`, `home`).
-        #[arg(long)]
+    /// Mint a single-use, short-lived cloud-init bundle (zip) for a new worker.
+    #[command(visible_alias = "join")]
+    Init {
+        /// Declared failure-domain site (e.g., `ovh-gra`, `hetzner-fsn1`, `home`).
+        #[arg(long, default_value = "datacenter")]
         site: String,
         /// Optional coarse geographic region (e.g., `eu`, `us-east`).
         #[arg(long)]
@@ -140,7 +142,10 @@ enum NodeCmd {
         /// Expiration time in hours (1..=168).
         #[arg(long)]
         ttl_hours: Option<u32>,
-        /// Print only the raw cloud-init script (ideal for piping or pasting).
+        /// Output zipfile path (defaults to `groupcloud-node-<name|token>.zip`).
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+        /// Print only the raw cloud-init script to stdout instead of writing a zipfile.
         #[arg(long, default_value_t = false)]
         raw: bool,
     },
@@ -338,6 +343,18 @@ async fn main() -> Result<()> {
 
     let cfg = load_effective_config(&cli)?;
     let doctor_exit_code = matches!(cli.command, Command::Doctor { exit_code: true });
+    let node_zip_output = match &cli.command {
+        Command::Node {
+            action:
+                NodeCmd::Init {
+                    output,
+                    name,
+                    raw: false,
+                    ..
+                },
+        } => Some((output.clone(), name.clone())),
+        _ => None,
+    };
     let (req, raw_script) = match &cli.command {
         Command::Status => (GatewayRequest::Status, false),
         Command::Doctor { .. } => (GatewayRequest::Doctor, false),
@@ -380,12 +397,13 @@ async fn main() -> Result<()> {
             MemberCmd::List => (GatewayRequest::MemberList, false),
         },
         Command::Node { action } => match action {
-            NodeCmd::Join {
+            NodeCmd::Init {
                 site,
                 region,
                 name,
                 ttl_hours,
                 raw,
+                ..
             } => (
                 GatewayRequest::NodeJoin {
                     site: site.clone(),
@@ -471,6 +489,58 @@ async fn main() -> Result<()> {
             std::process::exit(2);
         }
         return Ok(());
+    }
+
+    if !cli.json && !raw_script {
+        if let (GatewayResponse::JoinSnippet(snippet), Some((out_opt, name_hint))) =
+            (&resp, node_zip_output)
+        {
+            let zip_path = out_opt.unwrap_or_else(|| {
+                let stem = name_hint.as_deref().unwrap_or(&snippet.token_name);
+                PathBuf::from(format!("groupcloud-node-{stem}.zip"))
+            });
+            let readme = format!(
+                "groupcloud worker join bundle\n\
+                 =============================\n\
+                 Token:   {}\n\
+                 Owner:   {}\n\
+                 Site:    {}\n\
+                 Expires: {}\n\n\
+                 Next steps:\n\
+                 1. Cloud/dedicated server (OVH, Hetzner, etc.):\n\
+                    Paste `cloud-init.sh` into the provider's cloud-init / User Data field\n\
+                    when installing a fresh Ubuntu LTS or Debian OS.\n\
+                 2. Home machine (no cloud-init field):\n\
+                    Copy `cloud-init.sh` to the fresh OS install and run:\n\
+                      sudo bash cloud-init.sh\n\n\
+                 Monitor admission from your laptop:\n\
+                   gcl node list\n",
+                snippet.token_name, snippet.owner, snippet.site, snippet.expires_at
+            );
+            write_zip_file(
+                &zip_path,
+                &[
+                    ZipEntry {
+                        name: "cloud-init.sh",
+                        data: snippet.cloud_init_script.as_bytes(),
+                        unix_mode: 0o755,
+                    },
+                    ZipEntry {
+                        name: "README.txt",
+                        data: readme.as_bytes(),
+                        unix_mode: 0o644,
+                    },
+                ],
+            )?;
+            println!("Wrote worker join bundle to {}", zip_path.display());
+            println!(
+                "  Token:   {} (owner={}, site={}, expires={})",
+                snippet.token_name, snippet.owner, snippet.site, snippet.expires_at
+            );
+            println!("  Contains: cloud-init.sh, README.txt");
+            println!("  Next: unzip and paste cloud-init.sh into your provider's cloud-init field (or run `sudo bash cloud-init.sh` on a home box).");
+            return Ok(());
+        }
     }
 
     print_human_response(&resp, raw_script);

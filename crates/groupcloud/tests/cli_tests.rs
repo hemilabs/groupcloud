@@ -1,9 +1,74 @@
 use groupcloud::config::CliConfig;
 use groupcloud::proxy::{run_local_proxy_over_io, DuplexIo};
+use groupcloud::zipfile::{build_zip, crc32, write_zip_file, ZipEntry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+#[test]
+fn zipfile_crc32_and_archive_roundtrip() {
+    // Standard IEEE 802.3 CRC-32 check value for ASCII "123456789".
+    assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let zip_path = tmp.path().join("bundle.zip");
+    let script = b"#!/usr/bin/env bash\necho hello\n";
+    let readme = b"Instructions here\n";
+
+    write_zip_file(
+        &zip_path,
+        &[
+            ZipEntry {
+                name: "cloud-init.sh",
+                data: script,
+                unix_mode: 0o755,
+            },
+            ZipEntry {
+                name: "README.txt",
+                data: readme,
+                unix_mode: 0o644,
+            },
+        ],
+    )
+    .expect("write zip");
+
+    let raw = std::fs::read(&zip_path).expect("read zip");
+    assert_eq!(&raw[0..4], b"PK\x03\x04");
+    assert_eq!(
+        raw,
+        build_zip(&[
+            ZipEntry {
+                name: "cloud-init.sh",
+                data: script,
+                unix_mode: 0o755,
+            },
+            ZipEntry {
+                name: "README.txt",
+                data: readme,
+                unix_mode: 0o644,
+            },
+        ])
+        .expect("deterministic zip")
+    );
+
+    // Validate full PKZIP compliance using Python's stdlib zipfile module.
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sys, zipfile; \
+             z = zipfile.ZipFile(sys.argv[1]); \
+             assert z.testzip() is None; \
+             assert z.namelist() == ['cloud-init.sh', 'README.txt']; \
+             assert z.read('cloud-init.sh') == b'#!/usr/bin/env bash\\necho hello\\n'; \
+             assert (z.getinfo('cloud-init.sh').external_attr >> 16) & 0o777 == 0o755; \
+             assert (z.getinfo('README.txt').external_attr >> 16) & 0o777 == 0o644",
+        )
+        .arg(&zip_path)
+        .status()
+        .expect("python3 zipfile check");
+    assert!(status.success(), "python3 zipfile verification failed");
+}
 
 #[test]
 fn config_roundtrip_and_kubeconfig_rendering() {
