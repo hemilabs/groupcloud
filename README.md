@@ -41,6 +41,9 @@ gcl clu finish ubuntu@<server-ip-or-hostname>
 gcl node init
 ```
 
+See [`doc/admin-guide.md`](doc/admin-guide.md) for Tailscale setup, member
+management, health checks, upgrades, recovery, and HA playbooks.
+
 ### Members
 
 Ask a cluster admin to invite you to the tailnet and register your SSH public
@@ -60,8 +63,8 @@ kubectl get pods
 gcl lease create --days 3
 ```
 
-See [`doc/guide.md`](doc/guide.md) for batch jobs, services, quotas, SSH
-leases, and contributing nodes.
+See [`doc/user-guide.md`](doc/user-guide.md) for batch jobs, services, quotas,
+SSH leases, and contributing nodes.
 
 ### Developers
 
@@ -89,10 +92,11 @@ python3 tests/e2e/run_kvm_e2e.py
 
 ## Documentation
 
-- [`doc/guide.md`](doc/guide.md): member guide for CLI setup, Kubernetes jobs
-  and services, SSH dev leases, and node contribution.
-- [`doc/ops.md`](doc/ops.md): admin and day-2 operations guide, Ansible
-  bootstrap and upgrades, recovery SSH, and cluster maintenance.
+- [`doc/user-guide.md`](doc/user-guide.md): member guide for CLI setup,
+  Kubernetes workloads, SSH dev leases, and node contribution.
+- [`doc/admin-guide.md`](doc/admin-guide.md): admin guide for cluster
+  creation, member and node administration, upgrades, recovery, and
+  maintenance.
 - [`DESIGN.md`](DESIGN.md): system architecture, technology stack, security
   invariants, and accepted trade-offs.
 - [`doc/roadmap.md`](doc/roadmap.md): planned Phase 2+ components and
