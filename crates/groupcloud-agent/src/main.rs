@@ -100,6 +100,7 @@ async fn main() -> Result<()> {
                     k3s_version: detect_k3s_version(),
                     active_leases: reconciler.active_lease_names(),
                     cleaned_leases: reconciler.cleaned_lease_names(),
+                    reboot_required: reconciler.reboot_required(),
                 };
                 match http
                     .post(&sync_url)

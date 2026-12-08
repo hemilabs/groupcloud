@@ -153,6 +153,8 @@ struct ServeArgs {
     vanish_grace_secs: i64,
     #[arg(long, env = "GROUPCLOUD_MAX_LEASE_DAYS", default_value_t = 30)]
     max_lease_days: u32,
+    #[arg(long, env = "GROUPCLOUD_ALERT_WEBHOOK_URL")]
+    alert_webhook_url: Option<String>,
 }
 
 #[tokio::main]
@@ -296,6 +298,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         vanish_grace_period: Duration::seconds(args.vanish_grace_secs),
         unmanaged_tailnet: args.unmanaged_tailnet,
         tailnet_tag_owners: tag_owners,
+        alert_webhook_url: args
+            .alert_webhook_url
+            .clone()
+            .filter(|u| !u.trim().is_empty()),
         ..ServiceConfig::default()
     };
 

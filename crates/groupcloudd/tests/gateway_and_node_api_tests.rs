@@ -163,6 +163,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
             k3s_version: None,
             active_leases: vec![],
             cleaned_leases: vec![],
+            reboot_required: false,
         })
         .send()
         .await
@@ -178,6 +179,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
             k3s_version: None,
             active_leases: vec![],
             cleaned_leases: vec![],
+            reboot_required: false,
         })
         .send()
         .await

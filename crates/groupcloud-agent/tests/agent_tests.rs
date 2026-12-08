@@ -189,3 +189,24 @@ fn agent_upgrade_verifies_sha256() {
         .expect("verified upgrade");
     assert_eq!(backend.snapshot().upgraded_sha256, Some(sha));
 }
+
+#[test]
+fn mock_backend_and_reconciler_report_reboot_required() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockSystemBackend::new());
+    let rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "100.64.0.10".to_string(),
+        tmp.path().join("leases.json"),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    assert!(!rec.reboot_required());
+    backend.set_reboot_required(true);
+    assert!(rec.reboot_required());
+    assert!(backend.snapshot().reboot_required);
+    backend.set_reboot_required(false);
+    assert!(!rec.reboot_required());
+}

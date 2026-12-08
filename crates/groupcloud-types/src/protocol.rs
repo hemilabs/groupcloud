@@ -19,6 +19,7 @@ pub enum LeaseTarget {
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum GatewayRequest {
     Status,
+    Doctor,
     MemberAdd {
         username: String,
         ssh_public_keys: Vec<String>,
@@ -69,6 +70,7 @@ pub struct GatewayError {
 #[serde(tag = "status", content = "data", rename_all = "kebab-case")]
 pub enum GatewayResponse {
     Status(ClusterStatus),
+    Doctor(ClusterHealthReport),
     Member(MemberSummary),
     Members(Vec<MemberSummary>),
     JoinSnippet(NodeJoinSnippet),
@@ -78,6 +80,31 @@ pub enum GatewayResponse {
     Leases(Vec<LeaseSummary>),
     Ok { message: String },
     Error(GatewayError),
+}
+
+/// Severity of an individual cluster health diagnostic finding.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum HealthSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// Single diagnostic finding produced by `groupcloud doctor`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthFinding {
+    pub severity: HealthSeverity,
+    pub component: String,
+    pub message: String,
+}
+
+/// Aggregated cluster health digest returned by `groupcloud doctor`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterHealthReport {
+    pub healthy: bool,
+    pub checked_at: DateTime<Utc>,
+    pub findings: Vec<HealthFinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,6 +150,8 @@ pub struct NodeSummary {
     pub ready: bool,
     pub agent_version: Option<String>,
     pub last_heartbeat: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reboot_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,6 +210,8 @@ pub struct AgentSyncRequest {
     pub k3s_version: Option<String>,
     pub active_leases: Vec<String>,
     pub cleaned_leases: Vec<String>,
+    #[serde(default)]
+    pub reboot_required: bool,
 }
 
 /// Desired state returned by `groupcloudd` to `groupcloud-agent`.

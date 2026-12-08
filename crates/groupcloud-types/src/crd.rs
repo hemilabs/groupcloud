@@ -212,6 +212,8 @@ pub struct ManagedNodeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k3s_version: Option<String>,
     #[serde(default)]
+    pub reboot_required: bool,
+    #[serde(default)]
     pub phase: NodePhase,
 }
 

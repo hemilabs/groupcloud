@@ -65,6 +65,10 @@ impl LeaseReconciler {
         self.cache.pending_cleaned.iter().cloned().collect()
     }
 
+    pub fn reboot_required(&self) -> bool {
+        self.backend.reboot_required()
+    }
+
     /// Enforces local lease expiration WITHOUT contacting the control plane.
     /// Guarantees expired leases leave no processes, sudoers, keys, accounts, or open sshd
     /// even when the node is completely cut off from the control plane.

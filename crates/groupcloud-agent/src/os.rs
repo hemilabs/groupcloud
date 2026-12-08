@@ -37,6 +37,8 @@ pub trait SystemBackend: Send + Sync {
     fn sync_cp_admin_keys(&self, admin_ssh_keys: &[String]) -> Result<()>;
 
     fn apply_agent_upgrade(&self, binary_bytes: &[u8], expected_sha256: &str) -> Result<()>;
+
+    fn reboot_required(&self) -> bool;
 }
 
 /// Renders the `/etc/ssh/sshd_config.d/90-groupcloud-leases.conf` drop-in for a worker or CP node.
@@ -363,6 +365,10 @@ impl SystemBackend for LinuxSystemBackend {
         info!(path = %self.agent_binary_path.display(), "applied verified groupcloud-agent upgrade");
         Ok(())
     }
+
+    fn reboot_required(&self) -> bool {
+        Path::new("/var/run/reboot-required").exists()
+    }
 }
 
 /// Recorded user state in `MockSystemBackend`.
@@ -381,6 +387,7 @@ pub struct MockOsState {
     pub sshd_dropin: Option<String>,
     pub cp_admin_keys: Vec<String>,
     pub upgraded_sha256: Option<String>,
+    pub reboot_required: bool,
 }
 
 /// In-memory OS backend for deterministic unit testing of lease lifecycle & offline cleanup.
@@ -394,6 +401,10 @@ impl MockSystemBackend {
         Self::default()
     }
 
+    pub fn set_reboot_required(&self, required: bool) {
+        self.state.lock().expect("lock").reboot_required = required;
+    }
+
     pub fn snapshot(&self) -> MockOsState {
         let guard = self.state.lock().expect("lock");
         MockOsState {
@@ -403,6 +414,7 @@ impl MockSystemBackend {
             sshd_dropin: guard.sshd_dropin.clone(),
             cp_admin_keys: guard.cp_admin_keys.clone(),
             upgraded_sha256: guard.upgraded_sha256.clone(),
+            reboot_required: guard.reboot_required,
         }
     }
 }
@@ -466,5 +478,9 @@ impl SystemBackend for MockSystemBackend {
         }
         self.state.lock().expect("lock").upgraded_sha256 = Some(actual);
         Ok(())
+    }
+
+    fn reboot_required(&self) -> bool {
+        self.state.lock().expect("lock").reboot_required
     }
 }

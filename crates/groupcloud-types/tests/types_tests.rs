@@ -164,4 +164,37 @@ fn gateway_protocol_roundtrip() {
         let d: GatewayResponse = serde_json::from_str(&j).expect("deserialize list response");
         assert_eq!(list_resp, d);
     }
+
+    // Verify Doctor request/response and backwards-compatible AgentSyncRequest reboot_required default.
+    let doc_req = GatewayRequest::Doctor;
+    let doc_req_json = serde_json::to_string(&doc_req).expect("serialize doctor req");
+    assert_eq!(
+        serde_json::from_str::<GatewayRequest>(&doc_req_json).expect("deserialize doctor req"),
+        doc_req
+    );
+    let doc_resp = GatewayResponse::Doctor(groupcloud_types::ClusterHealthReport {
+        healthy: false,
+        checked_at: chrono::Utc::now(),
+        findings: vec![groupcloud_types::HealthFinding {
+            severity: groupcloud_types::HealthSeverity::Warning,
+            component: "node/worker-1".to_string(),
+            message: "reboot required".to_string(),
+        }],
+    });
+    let doc_resp_json = serde_json::to_string(&doc_resp).expect("serialize doctor resp");
+    assert_eq!(
+        serde_json::from_str::<GatewayResponse>(&doc_resp_json).expect("deserialize doctor resp"),
+        doc_resp
+    );
+
+    let legacy_sync_json = r#"{
+        "node_name": "worker-1",
+        "agent_version": "0.1.0",
+        "k3s_version": null,
+        "active_leases": [],
+        "cleaned_leases": []
+    }"#;
+    let parsed_sync: groupcloud_types::AgentSyncRequest =
+        serde_json::from_str(legacy_sync_json).expect("legacy AgentSyncRequest");
+    assert!(!parsed_sync.reboot_required);
 }
