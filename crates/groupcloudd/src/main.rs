@@ -248,6 +248,24 @@ fn build_tailnet_provider(args: &ServeArgs) -> Result<(Arc<dyn TailnetProvider>,
     }
 }
 
+fn validate_kube_config(cfg: &Config) -> Result<()> {
+    if cfg.accept_invalid_certs {
+        anyhow::bail!(
+            "Kubernetes client config for {} enables insecure-skip-tls-verify, which is not permitted",
+            cfg.cluster_url
+        );
+    }
+    if cfg.cluster_url.scheme_str() != Some("https")
+        || cfg.cluster_url.host().is_none_or(str::is_empty)
+    {
+        anyhow::bail!(
+            "Kubernetes client cluster URL '{}' must use https://",
+            cfg.cluster_url
+        );
+    }
+    Ok(())
+}
+
 async fn run_serve(args: ServeArgs) -> Result<()> {
     let socket_mode = u32::from_str_radix(args.gateway_socket_mode.trim_start_matches("0o"), 8)
         .context("parsing --gateway-socket-mode as octal")?;
@@ -261,29 +279,29 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         args.k3s_token.clone()
     };
 
-    let (store, k8s_proxy): (Arc<dyn StateStore>, Option<Arc<K8sImpersonationProxy>>) =
-        if args.in_memory {
-            (Arc::new(MemoryStateStore::new()), None)
+    let (store, k8s_proxy): (Arc<dyn StateStore>, Option<Arc<K8sImpersonationProxy>>) = if args
+        .in_memory
+    {
+        (Arc::new(MemoryStateStore::new()), None)
+    } else {
+        let cfg = if let Some(ref kc_path) = args.kubeconfig {
+            let kc = Kubeconfig::read_from(kc_path)
+                .with_context(|| format!("reading kubeconfig {}", kc_path.display()))?;
+            Config::from_custom_kubeconfig(kc, &kube::config::KubeConfigOptions::default()).await?
         } else {
-            let client = if let Some(ref kc_path) = args.kubeconfig {
-                let kc = Kubeconfig::read_from(kc_path)
-                    .with_context(|| format!("reading kubeconfig {}", kc_path.display()))?;
-                let cfg =
-                    Config::from_custom_kubeconfig(kc, &kube::config::KubeConfigOptions::default())
-                        .await?;
-                Client::try_from(cfg)?
-            } else {
-                Client::try_default().await?
-            };
-            let proxy = if let Some(ref kc_path) = args.kubeconfig {
-                Some(Arc::new(K8sImpersonationProxy::from_kubeconfig_path(
-                    kc_path,
-                )?))
-            } else {
-                None
-            };
-            (Arc::new(KubeStateStore::new(client)), proxy)
+            Config::infer().await?
         };
+        validate_kube_config(&cfg)?;
+        let client = Client::try_from(cfg)?;
+        let proxy = if let Some(ref kc_path) = args.kubeconfig {
+            Some(Arc::new(K8sImpersonationProxy::from_kubeconfig_path(
+                kc_path,
+            )?))
+        } else {
+            None
+        };
+        (Arc::new(KubeStateStore::new(client)), proxy)
+    };
 
     let (tailnet, tag_owners) = build_tailnet_provider(&args)?;
     let svc_cfg = ServiceConfig {
@@ -400,4 +418,87 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let _ = reconciler_handle.await;
     let _ = gateway_handle.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_kube_config_accepts_verified_https() {
+        let cfg = Config::new("https://127.0.0.1:6443".parse().expect("valid uri"));
+        validate_kube_config(&cfg).expect("verified https config should pass");
+    }
+
+    #[test]
+    fn validate_kube_config_rejects_accept_invalid_certs() {
+        let mut cfg = Config::new("https://127.0.0.1:6443".parse().expect("valid uri"));
+        cfg.accept_invalid_certs = true;
+        let Err(err) = validate_kube_config(&cfg) else {
+            panic!("expected accept_invalid_certs to be rejected");
+        };
+        assert!(
+            err.to_string().contains("insecure-skip-tls-verify"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn validate_kube_config_rejects_plaintext_http() {
+        let cfg = Config::new("http://10.0.0.5:8080".parse().expect("valid uri"));
+        let Err(err) = validate_kube_config(&cfg) else {
+            panic!("expected http:// cluster_url to be rejected");
+        };
+        assert!(
+            err.to_string().contains("https://"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn validate_kube_config_rejects_hostless_https() {
+        let cfg = Config::new("https://:6443".parse().expect("valid uri"));
+        let Err(err) = validate_kube_config(&cfg) else {
+            panic!("expected hostless https://:6443 cluster_url to be rejected");
+        };
+        assert!(
+            err.to_string().contains("https://"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_kube_config_rejects_insecure_kubeconfig_yaml() {
+        let kc = Kubeconfig::from_yaml(
+            r"apiVersion: v1
+kind: Config
+current-context: default
+contexts:
+- name: default
+  context:
+    cluster: default
+    user: default
+clusters:
+- name: default
+  cluster:
+    server: https://127.0.0.1:6443
+    insecure-skip-tls-verify: true
+users:
+- name: default
+  user:
+    token: test-token
+",
+        )
+        .expect("parse kubeconfig");
+        let cfg = Config::from_custom_kubeconfig(kc, &kube::config::KubeConfigOptions::default())
+            .await
+            .expect("load config");
+        let Err(err) = validate_kube_config(&cfg) else {
+            panic!("expected insecure kubeconfig to fail validation");
+        };
+        assert!(
+            err.to_string().contains("insecure-skip-tls-verify"),
+            "unexpected error: {err:#}"
+        );
+    }
 }
