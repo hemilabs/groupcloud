@@ -255,7 +255,9 @@ fn validate_kube_config(cfg: &Config) -> Result<()> {
             cfg.cluster_url
         );
     }
-    if cfg.cluster_url.scheme_str() != Some("https") || cfg.cluster_url.authority().is_none() {
+    if cfg.cluster_url.scheme_str() != Some("https")
+        || cfg.cluster_url.host().is_none_or(str::is_empty)
+    {
         anyhow::bail!(
             "Kubernetes client cluster URL '{}' must use https://",
             cfg.cluster_url
@@ -446,6 +448,18 @@ mod tests {
         let cfg = Config::new("http://10.0.0.5:8080".parse().expect("valid uri"));
         let Err(err) = validate_kube_config(&cfg) else {
             panic!("expected http:// cluster_url to be rejected");
+        };
+        assert!(
+            err.to_string().contains("https://"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn validate_kube_config_rejects_hostless_https() {
+        let cfg = Config::new("https://:6443".parse().expect("valid uri"));
+        let Err(err) = validate_kube_config(&cfg) else {
+            panic!("expected hostless https://:6443 cluster_url to be rejected");
         };
         assert!(
             err.to_string().contains("https://"),
