@@ -28,22 +28,36 @@ struct_excessive_bools = "allow"
 too_many_lines = "allow"
 
 [workspace.dependencies]
+anyhow = "1.0"
 async-trait = "0.1"
+axum = "0.8"
 base64 = "0.22"
+bytes = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures = "0.3"
 hex = "0.4"
+http = "1.2"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
 k8s-openapi = { version = "0.24", features = ["v1_31"] }
 kube = { version = "0.98", features = ["runtime", "derive", "client", "rustls-tls"], default-features = false }
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 schemars = { version = "0.8", features = ["chrono"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
 sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat", "io"] }
+tower = "0.5"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.12", features = ["v4"] }
+yamux = "0.13"
 groupcloud-types = { path = "crates/groupcloud-types" }
 groupcloud-tailnet = { path = "crates/groupcloud-tailnet" }
