@@ -409,10 +409,49 @@ impl SystemBackend for LinuxSystemBackend {
                     );
                 }
 
-                if is_active {
-                    let _ = run_cmd("systemctl", &["reload", "ssh.service"]);
+                let started_ok = if is_active {
+                    let reload = run_cmd("systemctl", &["reload", "ssh.service"])?;
+                    if !reload.status.success() {
+                        warn!(
+                            stderr = %String::from_utf8_lossy(&reload.stderr).trim(),
+                            "systemctl reload ssh.service failed; falling back to start"
+                        );
+                    }
+                    reload.status.success()
                 } else {
-                    let _ = run_cmd("systemctl", &["start", "ssh.service"]);
+                    false
+                };
+
+                if !started_ok {
+                    let start = run_cmd("systemctl", &["start", "ssh.service"])?;
+                    if !start.status.success() {
+                        // Recover from an orphaned sshd listener left in ssh.service's cgroup
+                        // (e.g. after a systemd daemon-reload desync): terminating only ssh.service's
+                        // cgroup leaves active user sessions in session-*.scope untouched, and
+                        // recreating /run/sshd repairs RuntimeDirectory=sshd cleanup from the failed start.
+                        warn!(
+                            stderr = %String::from_utf8_lossy(&start.stderr).trim(),
+                            "systemctl start ssh.service failed; clearing orphaned ssh.service cgroup and retrying"
+                        );
+                        let _ = run_cmd(
+                            "systemctl",
+                            &["kill", "--kill-who=all", "--signal=SIGTERM", "ssh.service"],
+                        );
+                        let _ = run_cmd("systemctl", &["reset-failed", "ssh.service"]);
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        std::fs::create_dir_all("/run/sshd")?;
+                        std::fs::set_permissions(
+                            "/run/sshd",
+                            std::fs::Permissions::from_mode(0o755),
+                        )?;
+                        let retry = run_cmd("systemctl", &["start", "ssh.service"])?;
+                        if !retry.status.success() {
+                            bail!(
+                                "systemctl start ssh.service failed after recovery: {}",
+                                String::from_utf8_lossy(&retry.stderr).trim()
+                            );
+                        }
+                    }
                 }
             }
         }
