@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use base64::Engine;
 use chrono::{Duration, Utc};
-use groupcloud_tailnet::MockTailnetProvider;
 use groupcloud_types::{
-    AgentSyncRequest, EnrollRequest, GatewayRequest, GatewayResponse, HealthSeverity, LeaseTarget,
-    NodePhase, MIN_UID,
+    decode_invite, generate_wg_keypair, AgentSyncRequest, EnrollRequest, GatewayRequest,
+    GatewayResponse, HealthSeverity, LeaseTarget, MemberEnrollRequest, NodePhase, NodeRole,
+    MIN_UID,
 };
-use groupcloudd::service::{GroupcloudService, ServiceConfig};
+use groupcloudd::service::{ControlPlaneBootstrap, GroupcloudService, ServiceConfig};
 use groupcloudd::store::{MemoryStateStore, StateStore};
 
 fn make_ed25519_key(seed: u8) -> String {
@@ -24,31 +24,42 @@ fn make_ed25519_key(seed: u8) -> String {
     )
 }
 
-fn setup_service() -> (
-    GroupcloudService,
-    Arc<MemoryStateStore>,
-    Arc<MockTailnetProvider>,
-    tempfile::TempDir,
-) {
+fn setup_service() -> (GroupcloudService, Arc<MemoryStateStore>, tempfile::TempDir) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let bin_path = tmp.path().join("groupcloud-agent-x86_64");
     std::fs::write(&bin_path, b"fake-agent-binary-bytes").expect("write agent bin");
+    let daemon_path = tmp.path().join("groupcloudd-x86_64");
+    std::fs::write(&daemon_path, b"fake-daemon-binary-bytes").expect("write daemon bin");
 
     let store = Arc::new(MemoryStateStore::new());
-    let tailnet = Arc::new(MockTailnetProvider::new(Some(
-        "http://headscale.local:8080".to_string(),
-    )));
     let cfg = ServiceConfig {
         cluster_name: "test-cluster".to_string(),
-        enroll_base_url: "http://100.64.0.1:8443".to_string(),
-        k3s_server_url: "https://100.64.0.1:6443".to_string(),
+        enroll_base_url: "http://10.200.0.1:8443".to_string(),
+        k3s_server_url: "https://10.200.0.1:6443".to_string(),
         k3s_join_token: "k3s-secret-token".to_string(),
         agent_binaries_dir: tmp.path().to_path_buf(),
         vanish_grace_period: Duration::minutes(10),
         ..ServiceConfig::default()
     };
-    let svc = GroupcloudService::new(store.clone(), tailnet.clone(), cfg);
-    (svc, store, tailnet, tmp)
+    let svc = GroupcloudService::new(store.clone(), cfg);
+    (svc, store, tmp)
+}
+
+async fn bootstrap_cp1(svc: &GroupcloudService) {
+    svc.ensure_control_plane_node(ControlPlaneBootstrap {
+        node_name: "cp-1".to_string(),
+        owner: "alice".to_string(),
+        site: "dc-1".to_string(),
+        region: Some("us-east".to_string()),
+        wg_ip: "10.200.0.1".to_string(),
+        wg_public_key: generate_wg_keypair().public_key,
+        public_ip: Some("203.0.113.1".to_string()),
+        wg_endpoint: Some("203.0.113.1:51820".to_string()),
+        ssh_host_pubkey: Some(make_ed25519_key(99)),
+        agent_token: "cp-1-token".to_string(),
+    })
+    .await
+    .expect("bootstrap cp-1");
 }
 
 fn extract_join_token(script: &str) -> String {
@@ -62,7 +73,7 @@ fn extract_join_token(script: &str) -> String {
 
 #[tokio::test]
 async fn member_lifecycle_authorization_and_instant_revocation() {
-    let (svc, store, tailnet, _tmp) = setup_service();
+    let (svc, store, _tmp) = setup_service();
 
     let admin = svc
         .ensure_bootstrap_admin(
@@ -123,8 +134,8 @@ async fn member_lifecycle_authorization_and_instant_revocation() {
         )
         .await
         .expect("render keys");
-    assert!(auth_keys.contains("--member alice\",restrict ssh-ed25519"));
-    assert!(auth_keys.contains("--member bob\",restrict ssh-ed25519"));
+    assert!(auth_keys.contains("--member alice --device default\",restrict ssh-ed25519"));
+    assert!(auth_keys.contains("--member bob --device default\",restrict ssh-ed25519"));
 
     // Register a live session for bob, then revoke bob.
     let mut bob_session = svc.sessions().subscribe("bob").await;
@@ -159,15 +170,11 @@ async fn member_lifecycle_authorization_and_instant_revocation() {
         svc.handle_gateway_rpc("bob", GatewayRequest::Status).await,
         GatewayResponse::Error(e) if e.code == "unauthorized"
     ));
-
-    let policies = tailnet.applied_policies().await;
-    let last_policy = policies.last().expect("policy applied");
-    assert!(!last_policy.groups["group:members"].contains(&"bob@example.com".to_string()));
 }
 
 #[tokio::test]
 async fn join_enroll_single_use_and_lease_lifecycle() {
-    let (svc, store, _tailnet, _tmp) = setup_service();
+    let (svc, store, _tmp) = setup_service();
 
     svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
         .await
@@ -190,6 +197,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
         .handle_gateway_rpc(
             "bob",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "home".to_string(),
                 region: Some("us-east".to_string()),
                 node_name_hint: Some("bob-gpu-01".to_string()),
@@ -201,9 +209,8 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
         panic!("expected JoinSnippet");
     };
     assert!(snippet.cloud_init_script.len() < 16_384);
-    assert!(snippet
-        .cloud_init_script
-        .contains("TAILNET_LOGIN_SERVER='http://headscale.local:8080'"));
+    assert!(snippet.cloud_init_script.contains("WG_IP='10.200.1.1'"));
+    assert_eq!(snippet.wg_ip, "10.200.1.1");
 
     let raw_token = extract_join_token(&snippet.cloud_init_script);
     let enrolled = svc
@@ -213,6 +220,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.10".to_string(),
             tailnet_device_id: Some("dev-10".to_string()),
+            ..EnrollRequest::default()
         })
         .await
         .expect("enroll");
@@ -228,7 +236,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             hostname: "evil".to_string(),
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.99".to_string(),
-            tailnet_device_id: None,
+            ..EnrollRequest::default()
         })
         .await;
     assert!(replay.is_err());
@@ -246,10 +254,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             AgentSyncRequest {
                 node_name: "bob-gpu-01".to_string(),
                 agent_version: "0.1.0".to_string(),
-                k3s_version: None,
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await;
@@ -263,9 +268,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
                 node_name: "bob-gpu-01".to_string(),
                 agent_version: "0.1.0".to_string(),
                 k3s_version: Some("v1.31.4+k3s1".to_string()),
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -301,7 +304,8 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
         panic!("expected Lease");
     };
     assert_eq!(lease.node_name, "bob-gpu-01");
-    assert_eq!(lease.tailnet_ip.as_deref(), Some("100.64.0.10"));
+    assert_eq!(lease.tailnet_ip.as_deref(), Some("10.200.1.1"));
+    assert!(lease.behind_nat);
     assert!(!lease.privileged);
 
     // Admin alice can check out a privileged lease on bob's worker.
@@ -327,10 +331,8 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             AgentSyncRequest {
                 node_name: "bob-gpu-01".to_string(),
                 agent_version: "0.1.0".to_string(),
-                k3s_version: None,
                 active_leases: vec![lease.lease_name.clone()],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -354,10 +356,9 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             AgentSyncRequest {
                 node_name: "bob-gpu-01".to_string(),
                 agent_version: "0.1.0".to_string(),
-                k3s_version: None,
                 active_leases: vec![admin_lease.lease_name.clone()],
                 cleaned_leases: vec![lease.lease_name],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -368,7 +369,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
 
 #[tokio::test]
 async fn reconciler_handles_vanished_node_and_expired_join_token() {
-    let (svc, store, tailnet, _tmp) = setup_service();
+    let (svc, store, _tmp) = setup_service();
     svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
         .await
         .expect("alice");
@@ -378,6 +379,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
         .handle_gateway_rpc(
             "alice",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "hetzner-fsn1".to_string(),
                 region: Some("eu".to_string()),
                 node_name_hint: Some("worker-eu-1".to_string()),
@@ -392,6 +394,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
         .handle_gateway_rpc(
             "alice",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "hetzner-fsn1".to_string(),
                 region: None,
                 node_name_hint: Some("never-joined".to_string()),
@@ -407,6 +410,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.20".to_string(),
             tailnet_device_id: Some("dev-eu-1".to_string()),
+            ..EnrollRequest::default()
         })
         .await
         .expect("enroll");
@@ -416,10 +420,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
             AgentSyncRequest {
                 node_name: "worker-eu-1".to_string(),
                 agent_version: "0.1.0".to_string(),
-                k3s_version: None,
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -442,16 +443,18 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
         .snapshot_drained_nodes()
         .await
         .contains(&"worker-eu-1".to_string()));
-    assert!(tailnet
-        .removed_device_ids()
-        .await
-        .contains(&"dev-eu-1".to_string()));
-    assert_eq!(tailnet.revoked_key_ids().await.len(), 1);
+    // The unredeemed join token must be marked consumed (<expired>) so its pending WG peer is pruned.
+    let tokens = store.list_join_tokens().await.expect("tokens");
+    assert!(tokens.iter().any(|t| t
+        .status
+        .as_ref()
+        .and_then(|s| s.consumed_by_node.as_deref())
+        == Some("<expired>")));
 }
 
 #[tokio::test]
 async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
-    let (svc, store, _tailnet, _tmp) = setup_service();
+    let (svc, store, _tmp) = setup_service();
     svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
         .await
         .expect("alice");
@@ -466,6 +469,7 @@ async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
                 .handle_gateway_rpc(
                     "alice",
                     GatewayRequest::NodeJoin {
+                        role: NodeRole::Worker,
                         site: "hetzner-fsn1".to_string(),
                         region: Some("eu".to_string()),
                         node_name_hint: Some(name.clone()),
@@ -481,7 +485,7 @@ async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
                 hostname: name,
                 arch: "x86_64".to_string(),
                 tailnet_ip: ip,
-                tailnet_device_id: None,
+                ..EnrollRequest::default()
             })
             .await
             .expect("enroll")
@@ -499,9 +503,7 @@ async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
                 node_name: w.node_name.clone(),
                 agent_version: "0.1.0".to_string(),
                 k3s_version: Some(ver.to_string()),
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -525,9 +527,8 @@ async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
             node_name: "worker-1".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("k3s version v1.31.4+k3s1 (abc123)".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: true,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -643,10 +644,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(tmp.path().join("groupcloud-agent-x86_64"), b"bin").expect("bin");
     let store = Arc::new(MemoryStateStore::new());
-    let tailnet = Arc::new(MockTailnetProvider::default());
     let svc = GroupcloudService::new(
         store,
-        tailnet,
         ServiceConfig {
             cluster_name: "alert-test".to_string(),
             agent_binaries_dir: tmp.path().to_path_buf(),
@@ -662,6 +661,7 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
         .handle_gateway_rpc(
             "alice",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "dc".to_string(),
                 region: None,
                 node_name_hint: Some("worker-a".to_string()),
@@ -678,7 +678,7 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             hostname: "worker-a".to_string(),
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.50".to_string(),
-            tailnet_device_id: None,
+            ..EnrollRequest::default()
         })
         .await
         .expect("enroll");
@@ -690,9 +690,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             node_name: "worker-a".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("v1.31.4+k3s1".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: false,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -708,9 +707,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             node_name: "worker-a".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("v1.31.4+k3s1".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: true,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -739,9 +737,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             node_name: "worker-a".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("v1.31.4+k3s1".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: false,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -757,9 +754,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             node_name: "worker-a".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("v1.31.4+k3s1".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: true,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -774,7 +770,7 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
 
 #[tokio::test]
 async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout() {
-    let (svc, store, _tailnet, _tmp) = setup_service();
+    let (svc, store, _tmp) = setup_service();
     svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
         .await
         .expect("alice");
@@ -802,6 +798,7 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
             .handle_gateway_rpc(
                 "alice",
                 GatewayRequest::NodeJoin {
+                    role: NodeRole::Worker,
                     site: "dc".to_string(),
                     region: None,
                     node_name_hint: Some(name.to_string()),
@@ -818,7 +815,7 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
                 hostname: name.to_string(),
                 arch: "x86_64".to_string(),
                 tailnet_ip: ip.to_string(),
-                tailnet_device_id: None,
+                ..EnrollRequest::default()
             })
             .await
             .expect("enroll");
@@ -828,9 +825,7 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
                 node_name: name.to_string(),
                 agent_version: "0.1.0".to_string(),
                 k3s_version: Some("v1.31.4+k3s1".to_string()),
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -946,9 +941,7 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
                 node_name: "worker-1".to_string(),
                 agent_version: "0.1.0".to_string(),
                 k3s_version: Some("v1.31.4+k3s1".to_string()),
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -976,7 +969,7 @@ fn make_ed25519_key_u32(seed: u32, comment: &str) -> String {
 
 #[tokio::test]
 async fn member_add_deduplicates_ssh_keys_preserving_order() {
-    let (svc, store, _tailnet, _tmp) = setup_service();
+    let (svc, store, _tmp) = setup_service();
 
     svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
         .await
@@ -1041,4 +1034,564 @@ async fn member_add_deduplicates_ssh_keys_preserving_order() {
         panic!("expected Member response, got {resp:?}");
     };
     assert_eq!(carol.key_count, 2_000);
+}
+
+#[tokio::test]
+async fn member_invites_devices_and_admin_lockout_guard() {
+    let (svc, _store, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    bootstrap_cp1(&svc).await;
+
+    // Mint invite for new member bob.
+    let GatewayResponse::Invite(inv) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberInvite {
+                username: "bob".to_string(),
+                admin: false,
+                ttl_hours: Some(24),
+            },
+        )
+        .await
+    else {
+        panic!("expected Invite");
+    };
+    let decoded = decode_invite(&inv.invite_string).expect("decode gc1_");
+    assert_eq!(decoded.cluster, "test-cluster");
+    assert_eq!(decoded.gateways.len(), 1);
+    assert_eq!(decoded.gateways[0].host, "203.0.113.1");
+
+    // Redeem invite over SSH enroll path.
+    let enrolled = svc
+        .handle_member_enroll(
+            &inv.invite_id,
+            MemberEnrollRequest {
+                device_name: "bob-mbp".to_string(),
+                ssh_public_key: make_ed25519_key(20),
+            },
+        )
+        .await
+        .expect("enroll bob");
+    assert_eq!(enrolled.member, "bob");
+    assert!(!enrolled.admin);
+    assert_eq!(enrolled.device_name, "bob-mbp");
+
+    // Replay MUST fail.
+    assert!(svc
+        .handle_member_enroll(
+            &inv.invite_id,
+            MemberEnrollRequest {
+                device_name: "bob-other".to_string(),
+                ssh_public_key: make_ed25519_key(21),
+            },
+        )
+        .await
+        .is_err());
+
+    // Admin lockout guard: alice cannot revoke her own last remaining admin device.
+    let self_lockout = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::DeviceRevoke {
+                member: None,
+                device_name: "default".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(self_lockout, GatewayResponse::Error(e) if e.code == "bad_request"));
+
+    // Bob can list and revoke his own device.
+    let GatewayResponse::Devices(bob_devs) = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::DeviceList {
+                member: None,
+                all: false,
+            },
+        )
+        .await
+    else {
+        panic!("expected Devices");
+    };
+    assert_eq!(bob_devs.len(), 1);
+    assert_eq!(bob_devs[0].name, "bob-mbp");
+
+    let rev = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::DeviceRevoke {
+                member: None,
+                device_name: "bob-mbp".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(rev, GatewayResponse::Ok { .. }));
+}
+
+#[tokio::test]
+async fn optional_member_wg_hybrid_mesh_cp_join_and_default_public_leases() {
+    let (svc, _store, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    bootstrap_cp1(&svc).await;
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberAdd {
+                username: "bob".to_string(),
+                ssh_public_keys: vec![make_ed25519_key(2)],
+                admin: false,
+                tailnet_email: None,
+                quota: None,
+            },
+        )
+        .await;
+
+    // Non-admin bob cannot mint a control-plane join snippet.
+    let cp_denied = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::NodeJoin {
+                role: NodeRole::ControlPlane,
+                site: "dc-2".to_string(),
+                region: None,
+                node_name_hint: Some("cp-2".to_string()),
+                ttl_hours: Some(1),
+            },
+        )
+        .await;
+    assert!(matches!(cp_denied, GatewayResponse::Error(e) if e.code == "forbidden"));
+
+    // Admin alice mints CP-2 join snippet -> gets CP IP 10.200.0.2 and daemon binary URL.
+    let GatewayResponse::JoinSnippet(cp2_snip) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::NodeJoin {
+                role: NodeRole::ControlPlane,
+                site: "dc-2".to_string(),
+                region: None,
+                node_name_hint: Some("cp-2".to_string()),
+                ttl_hours: Some(1),
+            },
+        )
+        .await
+    else {
+        panic!("expected CP JoinSnippet");
+    };
+    assert_eq!(cp2_snip.wg_ip, "10.200.0.2");
+    assert_eq!(cp2_snip.role, NodeRole::ControlPlane);
+
+    let cp2_enrolled = svc
+        .handle_enroll(EnrollRequest {
+            join_token: extract_join_token(&cp2_snip.cloud_init_script),
+            hostname: "cp-2".to_string(),
+            arch: "x86_64".to_string(),
+            tailnet_ip: "10.200.0.2".to_string(),
+            public_ip: Some("203.0.113.2".to_string()),
+            wg_endpoint: Some("203.0.113.2:51820".to_string()),
+            ssh_host_pubkey: Some(make_ed25519_key(98)),
+            behind_nat: false,
+            ..EnrollRequest::default()
+        })
+        .await
+        .expect("enroll cp-2");
+    assert_eq!(cp2_enrolled.role, NodeRole::ControlPlane);
+    assert!(cp2_enrolled.daemon_binary_url.is_some());
+
+    // Enroll one home/NAT worker and one public datacenter worker.
+    let GatewayResponse::JoinSnippet(home_snip) = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
+                site: "home".to_string(),
+                region: Some("us".to_string()),
+                node_name_hint: Some("home-gpu".to_string()),
+                ttl_hours: Some(1),
+            },
+        )
+        .await
+    else {
+        panic!("expected home snippet");
+    };
+    let home_enr = svc
+        .handle_enroll(EnrollRequest {
+            join_token: extract_join_token(&home_snip.cloud_init_script),
+            hostname: "home-gpu".to_string(),
+            arch: "x86_64".to_string(),
+            tailnet_ip: home_snip.wg_ip.clone(),
+            behind_nat: true,
+            ..EnrollRequest::default()
+        })
+        .await
+        .expect("enroll home");
+    let home_sync = svc
+        .handle_agent_sync(
+            &home_enr.agent_token,
+            AgentSyncRequest {
+                node_name: "home-gpu".to_string(),
+                agent_version: "0.1.0".to_string(),
+                ..AgentSyncRequest::default()
+            },
+        )
+        .await
+        .expect("home sync");
+    assert!(!home_sync.public_ssh_enabled);
+    assert!(home_sync.wg_config.is_some());
+
+    let GatewayResponse::JoinSnippet(dc_snip) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
+                site: "hetzner-fsn1".to_string(),
+                region: Some("eu".to_string()),
+                node_name_hint: Some("dc-worker-1".to_string()),
+                ttl_hours: Some(1),
+            },
+        )
+        .await
+    else {
+        panic!("expected dc snippet");
+    };
+    let dc_enr = svc
+        .handle_enroll(EnrollRequest {
+            join_token: extract_join_token(&dc_snip.cloud_init_script),
+            hostname: "dc-worker-1".to_string(),
+            arch: "x86_64".to_string(),
+            tailnet_ip: dc_snip.wg_ip.clone(),
+            public_ip: Some("198.51.100.50".to_string()),
+            wg_endpoint: Some("198.51.100.50:51820".to_string()),
+            ssh_host_pubkey: Some(make_ed25519_key(77)),
+            behind_nat: false,
+            ..EnrollRequest::default()
+        })
+        .await
+        .expect("enroll dc");
+    let dc_sync = svc
+        .handle_agent_sync(
+            &dc_enr.agent_token,
+            AgentSyncRequest {
+                node_name: "dc-worker-1".to_string(),
+                agent_version: "0.1.0".to_string(),
+                ..AgentSyncRequest::default()
+            },
+        )
+        .await
+        .expect("dc sync");
+    assert!(dc_sync.public_ssh_enabled);
+
+    // Default `LeaseTarget::Any` selects public-IP dc-worker-1, NEVER home-gpu!
+    let GatewayResponse::Lease(any_lease) = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::LeaseCreate {
+                target: LeaseTarget::Any,
+                days: 3,
+                privileged: false,
+            },
+        )
+        .await
+    else {
+        panic!("expected Lease");
+    };
+    assert_eq!(any_lease.node_name, "dc-worker-1");
+    assert_eq!(any_lease.public_ip.as_deref(), Some("198.51.100.50"));
+    assert!(!any_lease.behind_nat);
+
+    // Optional member WireGuard enrollment & config generation (CP-routed + --direct).
+    let bob_wg = generate_wg_keypair();
+    let GatewayResponse::WgPeer(peer) = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::WgEnroll {
+                device_name: "bob-laptop".to_string(),
+                wg_public_key: bob_wg.public_key.clone(),
+                direct: false,
+            },
+        )
+        .await
+    else {
+        panic!("expected WgPeer");
+    };
+    assert_eq!(peer.wg_ip, "10.201.0.1");
+
+    let GatewayResponse::WgClientConfig(cfg_direct) = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::WgConfig {
+                device_name: "bob-laptop".to_string(),
+                direct: true,
+            },
+        )
+        .await
+    else {
+        panic!("expected WgClientConfig");
+    };
+    // 2 CPs + 1 public worker (home-gpu excluded from direct peers).
+    assert_eq!(cfg_direct.peers.len(), 3);
+
+    // CP-1 sync sees bob's member WG peer; revoking bob removes it immediately.
+    let cp1_sync = svc
+        .handle_agent_sync(
+            "cp-1-token",
+            AgentSyncRequest {
+                node_name: "cp-1".to_string(),
+                agent_version: "0.1.0".to_string(),
+                ..AgentSyncRequest::default()
+            },
+        )
+        .await
+        .expect("cp1 sync");
+    assert!(cp1_sync
+        .wg_config
+        .expect("cp1 wg_config")
+        .peers
+        .iter()
+        .any(|p| p.public_key == bob_wg.public_key));
+
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberRemove {
+                username: "bob".to_string(),
+            },
+        )
+        .await;
+    let cp1_sync_after = svc
+        .handle_agent_sync(
+            "cp-1-token",
+            AgentSyncRequest {
+                node_name: "cp-1".to_string(),
+                agent_version: "0.1.0".to_string(),
+                ..AgentSyncRequest::default()
+            },
+        )
+        .await
+        .expect("cp1 sync after revoke");
+    assert!(!cp1_sync_after
+        .wg_config
+        .expect("cp1 wg_config")
+        .peers
+        .iter()
+        .any(|p| p.public_key == bob_wg.public_key));
+}
+
+#[tokio::test]
+async fn stale_device_and_wg_peer_reaper_spares_last_admin_device() {
+    let (svc, store, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberAdd {
+                username: "bob".to_string(),
+                ssh_public_keys: vec![make_ed25519_key(2)],
+                admin: false,
+                tailnet_email: None,
+                quota: None,
+            },
+        )
+        .await;
+    let _ = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::WgEnroll {
+                device_name: "old-laptop".to_string(),
+                wg_public_key: generate_wg_keypair().public_key,
+                direct: false,
+            },
+        )
+        .await;
+
+    // Fast-forward 95 days (> default 90d threshold).
+    svc.reconcile_once(Utc::now() + Duration::days(95))
+        .await
+        .expect("reap stale");
+
+    // Bob's stale SSH device AND stale WireGuard peer are reaped.
+    let bob = store.get_member("bob").await.expect("get").expect("bob");
+    assert_eq!(bob.spec.devices.len(), 0);
+    assert_eq!(bob.spec.ssh_public_keys.len(), 0);
+    let peers = store.list_wg_peers().await.expect("peers");
+    assert!(peers.iter().all(|p| p.spec.revoked));
+
+    // Alice's sole active admin device MUST be spared so the cluster is never locked out!
+    let alice = store
+        .get_member("alice")
+        .await
+        .expect("get")
+        .expect("alice");
+    assert_eq!(alice.effective_ssh_keys().len(), 1);
+}
+
+#[tokio::test]
+async fn enrollment_blocks_node_overwrite_public_ip_injection_and_last_admin_removal() {
+    let (svc, _store, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    bootstrap_cp1(&svc).await;
+
+    // Refusing to remove the last active admin member.
+    let rm_resp = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberRemove {
+                username: "alice".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(rm_resp, GatewayResponse::Error(_)), "{rm_resp:?}");
+
+    // Add non-admin bob.
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberAdd {
+                username: "bob".to_string(),
+                ssh_public_keys: vec![make_ed25519_key(2)],
+                admin: false,
+                tailnet_email: None,
+                quota: None,
+            },
+        )
+        .await;
+
+    // Non-admin bob CANNOT mint a join token targeting existing control plane `cp-1`.
+    let dup_hint = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
+                site: "dc-1".to_string(),
+                region: None,
+                node_name_hint: Some("cp-1".to_string()),
+                ttl_hours: Some(1),
+            },
+        )
+        .await;
+    assert!(
+        matches!(dup_hint, GatewayResponse::Error(_)),
+        "{dup_hint:?}"
+    );
+
+    // Non-admin bob CANNOT overwrite `cp-1` by passing hostname="cp-1" at /enroll either.
+    let GatewayResponse::JoinSnippet(snip) = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
+                site: "dc-1".to_string(),
+                region: None,
+                node_name_hint: None,
+                ttl_hours: Some(1),
+            },
+        )
+        .await
+    else {
+        panic!("expected join snippet");
+    };
+    let tok = extract_join_token(&snip.cloud_init_script);
+    let overwrite_err = svc
+        .handle_enroll(EnrollRequest {
+            join_token: tok.clone(),
+            hostname: "cp-1".to_string(),
+            arch: "x86_64".to_string(),
+            tailnet_ip: snip.wg_ip.clone(),
+            ..Default::default()
+        })
+        .await;
+    assert!(overwrite_err.is_err(), "overwriting cp-1 must fail");
+
+    // Injected public_ip containing newline / SSH config directives MUST be rejected at /enroll.
+    let inject_err = svc
+        .handle_enroll(EnrollRequest {
+            join_token: tok,
+            hostname: "worker-safe".to_string(),
+            arch: "x86_64".to_string(),
+            tailnet_ip: snip.wg_ip,
+            public_ip: Some("198.51.100.5\nHost *\n  ProxyCommand sh".to_string()),
+            ..Default::default()
+        })
+        .await;
+    assert!(inject_err.is_err(), "injected public_ip must be rejected");
+}
+
+#[tokio::test]
+async fn duplicate_device_name_error_does_not_burn_single_use_invite() {
+    let (svc, _store, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    bootstrap_cp1(&svc).await;
+
+    // Mint first invite for bob and redeem with device "laptop".
+    let GatewayResponse::Invite(inv1) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberInvite {
+                username: "bob".to_string(),
+                admin: false,
+                ttl_hours: Some(24),
+            },
+        )
+        .await
+    else {
+        panic!("expected invite 1");
+    };
+    svc.handle_member_enroll(
+        &inv1.invite_id,
+        MemberEnrollRequest {
+            device_name: "laptop".to_string(),
+            ssh_public_key: make_ed25519_key(2),
+        },
+    )
+    .await
+    .expect("first enroll");
+
+    // Mint second invite for bob's second machine.
+    let GatewayResponse::Invite(inv2) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberInvite {
+                username: "bob".to_string(),
+                admin: false,
+                ttl_hours: Some(24),
+            },
+        )
+        .await
+    else {
+        panic!("expected invite 2");
+    };
+
+    // Accidentally colliding with existing device name "laptop" MUST fail WITHOUT consuming inv2!
+    let dup_err = svc
+        .handle_member_enroll(
+            &inv2.invite_id,
+            MemberEnrollRequest {
+                device_name: "laptop".to_string(),
+                ssh_public_key: make_ed25519_key(3),
+            },
+        )
+        .await;
+    assert!(dup_err.is_err(), "duplicate device name must fail");
+
+    // Retrying inv2 with a distinct device name "desktop" MUST succeed!
+    let retry_ok = svc
+        .handle_member_enroll(
+            &inv2.invite_id,
+            MemberEnrollRequest {
+                device_name: "desktop".to_string(),
+                ssh_public_key: make_ed25519_key(3),
+            },
+        )
+        .await
+        .expect("retry with distinct device name should succeed");
+    assert_eq!(retry_ok.device_name, "desktop");
 }

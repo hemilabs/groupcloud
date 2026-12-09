@@ -1,3 +1,5 @@
+use std::net::{IpAddr, Ipv4Addr};
+
 use base64::Engine;
 use thiserror::Error;
 
@@ -9,6 +11,18 @@ pub const MAX_UID: u32 = 59_999;
 pub const DEFAULT_LEASE_DAYS: u32 = 7;
 /// Maximum allowed lease duration in days.
 pub const MAX_LEASE_DAYS: u32 = 30;
+/// Default single-use member invite TTL in hours.
+pub const DEFAULT_INVITE_TTL_HOURS: u32 = 24;
+/// Maximum single-use member invite TTL in hours (7 days).
+pub const MAX_INVITE_TTL_HOURS: u32 = 168;
+/// Default stale device / `WireGuard` peer auto-reap threshold in days.
+pub const DEFAULT_STALE_DEVICE_DAYS: u32 = 90;
+/// Default `WireGuard` UDP listen port for cluster nodes.
+pub const DEFAULT_WG_PORT: u16 = 51820;
+/// Default `WireGuard` CIDR for cluster nodes (control planes + workers).
+pub const DEFAULT_NODE_WG_SUBNET: &str = "10.200.0.0/16";
+/// Default `WireGuard` CIDR for optional member OS-level `WireGuard` peers.
+pub const DEFAULT_MEMBER_WG_SUBNET: &str = "10.201.0.0/16";
 
 const RESERVED_USERNAMES: &[&str] = &[
     "root",
@@ -53,12 +67,22 @@ pub enum ValidationError {
     InvalidSiteName(String),
     #[error("invalid node name '{0}': must be a valid DNS-1123 subdomain label (1..=63 chars)")]
     InvalidNodeName(String),
+    #[error("invalid device name '{0}': must be 1..=63 lowercase chars [a-z0-9._-]")]
+    InvalidDeviceName(String),
     #[error("invalid UID {0}: must be in range {MIN_UID}..={MAX_UID}")]
     InvalidUid(u32),
     #[error("invalid lease duration {days} days: must be in range 1..={max}")]
     InvalidLeaseDays { days: u32, max: u32 },
     #[error("invalid SSH public key: {0}")]
     InvalidSshKey(String),
+    #[error("invalid WireGuard public key: {0}")]
+    InvalidWgKey(String),
+    #[error("invalid IPv4 address '{0}'")]
+    InvalidIpv4(String),
+    #[error("invalid host or IP address '{0}'")]
+    InvalidHost(String),
+    #[error("invalid network endpoint '{0}'")]
+    InvalidEndpoint(String),
     #[error("invalid version string '{0}': must be 1..=128 ASCII chars in [A-Za-z0-9._+-]")]
     InvalidVersion(String),
 }
@@ -97,6 +121,14 @@ pub fn validate_node_name(node: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Validates a member device or `WireGuard` peer name (DNS-1123 label).
+pub fn validate_device_name(name: &str) -> Result<(), ValidationError> {
+    if !is_dns_label(name) {
+        return Err(ValidationError::InvalidDeviceName(name.to_string()));
+    }
+    Ok(())
+}
+
 fn is_dns_label(s: &str) -> bool {
     if s.is_empty() || s.len() > 63 {
         return false;
@@ -131,6 +163,98 @@ pub fn validate_lease_days(days: u32, max_days: u32) -> Result<(), ValidationErr
             max: max_days,
         })
     }
+}
+
+/// Validates and normalizes a standard base64 `WireGuard` public key (32 raw bytes, 44 base64 chars).
+pub fn validate_wg_public_key(raw: &str) -> Result<String, ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(ValidationError::InvalidWgKey(
+            "must be non-empty base64 without whitespace or control characters".to_string(),
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| ValidationError::InvalidWgKey(format!("invalid base64: {e}")))?;
+    if decoded.len() != 32 {
+        return Err(ValidationError::InvalidWgKey(format!(
+            "expected 32 decoded bytes, got {}",
+            decoded.len()
+        )));
+    }
+    if decoded.iter().all(|&b| b == 0) {
+        return Err(ValidationError::InvalidWgKey(
+            "all-zero WireGuard key is forbidden".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates an IPv4 address string and returns its canonical string form.
+pub fn validate_ipv4_addr(raw: &str) -> Result<Ipv4Addr, ValidationError> {
+    raw.trim()
+        .parse::<Ipv4Addr>()
+        .map_err(|_| ValidationError::InvalidIpv4(raw.to_string()))
+}
+
+/// Validates an IPv4 address, IPv6 address (with or without brackets), or RFC-1123 hostname.
+/// Rejects whitespace, control characters, leading hyphens, and SSH/config metacharacters.
+pub fn validate_host_or_ip(raw: &str) -> Result<String, ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(ValidationError::InvalidHost(raw.to_string()));
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return Ok(unbracketed.to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.ends_with('-') || trimmed.starts_with('.') {
+        return Err(ValidationError::InvalidHost(raw.to_string()));
+    }
+    let labels: Vec<&str> = trimmed.trim_end_matches('.').split('.').collect();
+    if labels.is_empty() {
+        return Err(ValidationError::InvalidHost(raw.to_string()));
+    }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(ValidationError::InvalidHost(raw.to_string()));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return Err(ValidationError::InvalidHost(raw.to_string()));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(ValidationError::InvalidHost(raw.to_string()));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a `WireGuard` or SSH `host:port` endpoint string (rejecting whitespace/control chars).
+pub fn validate_endpoint(raw: &str) -> Result<String, ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(ValidationError::InvalidEndpoint(raw.to_string()));
+    }
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return Err(ValidationError::InvalidEndpoint(raw.to_string()));
+    };
+    validate_host_or_ip(host).map_err(|_| ValidationError::InvalidEndpoint(raw.to_string()))?;
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| ValidationError::InvalidEndpoint(raw.to_string()))?;
+    if port == 0 {
+        return Err(ValidationError::InvalidEndpoint(raw.to_string()));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Validates and normalizes an OpenSSH public key line, rejecting options, control characters,

@@ -3,6 +3,16 @@
   ansible.builtin.systemd_service:
     daemon_reload: true
 
+- name: Reload sysctl
+  ansible.builtin.command:
+    cmd: sysctl -p /etc/sysctl.d/99-groupcloud-wg.conf
+  changed_when: true
+
+- name: Restart wg0
+  ansible.builtin.systemd_service:
+    name: wg-quick@wg0
+    state: restarted
+
 - name: Restart sshd
   ansible.builtin.systemd_service:
     name: ssh

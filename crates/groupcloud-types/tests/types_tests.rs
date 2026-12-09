@@ -1,9 +1,15 @@
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
 use base64::Engine;
 use groupcloud_types::{
-    constant_time_eq_hex, generate_secret_token, sha256_hex, validate_lease_days,
+    constant_time_eq_hex, decode_invite, ed25519_ssh_keypair_from_seed, encode_invite,
+    generate_ed25519_ssh_keypair, generate_secret_token, generate_wg_keypair, sha256_hex,
+    validate_device_name, validate_endpoint, validate_ipv4_addr, validate_lease_days,
     validate_member_name, validate_node_name, validate_site_name, validate_ssh_public_key,
-    validate_uid, GatewayRequest, GatewayResponse, JoinToken, Lease, LeaseTarget, ManagedNode,
-    Member, MAX_LEASE_DAYS, MAX_UID, MIN_UID,
+    validate_uid, validate_wg_public_key, wg_public_from_private, CpGatewayEndpoint,
+    GatewayRequest, GatewayResponse, InvitePayload, JoinToken, Lease, LeaseTarget, ManagedNode,
+    Member, MemberInvite, WgPeer, MAX_LEASE_DAYS, MAX_UID, MIN_UID,
 };
 use kube::CustomResourceExt;
 
@@ -38,6 +44,111 @@ fn crd_schemas_generate_cleanly() {
 
     let lease_crd = Lease::crd();
     assert_eq!(lease_crd.spec.names.kind, "Lease");
+
+    let invite_crd = MemberInvite::crd();
+    assert_eq!(invite_crd.spec.names.kind, "MemberInvite");
+
+    let wg_peer_crd = WgPeer::crd();
+    assert_eq!(wg_peer_crd.spec.names.kind, "WgPeer");
+}
+
+#[test]
+fn wg_keypair_and_validation_roundtrip() {
+    let kp = generate_wg_keypair();
+    let pub_val = validate_wg_public_key(&kp.public_key).expect("valid wg pubkey");
+    assert_eq!(pub_val, kp.public_key);
+    assert_eq!(
+        wg_public_from_private(&kp.private_key).expect("derive pubkey"),
+        kp.public_key
+    );
+
+    // Reject bad keys (empty, wrong length, all-zeros, whitespace).
+    assert!(validate_wg_public_key("").is_err());
+    assert!(validate_wg_public_key("not-base64!!!").is_err());
+    assert!(
+        validate_wg_public_key(&base64::engine::general_purpose::STANDARD.encode([0u8; 32]))
+            .is_err()
+    );
+    assert!(validate_wg_public_key("AAAA").is_err());
+
+    assert!(validate_device_name("laptop-mbp").is_ok());
+    assert!(validate_device_name("Bad_Name").is_err());
+    assert!(validate_ipv4_addr("10.200.0.1").is_ok());
+    assert!(validate_ipv4_addr("999.1.1.1").is_err());
+    assert!(validate_endpoint("203.0.113.10:51820").is_ok());
+    assert!(validate_endpoint("203.0.113.10:0").is_err());
+    assert!(validate_endpoint("203.0.113.10").is_err());
+}
+
+#[test]
+fn ed25519_openssh_keypair_matches_real_ssh_keygen() {
+    let kp = generate_ed25519_ssh_keypair("groupcloud-test");
+    let norm = validate_ssh_public_key(&kp.public_key).expect("valid ed25519 pubkey");
+    assert_eq!(norm, kp.public_key);
+
+    // Deterministic derivation from seed reproduces identical public key.
+    let kp2 = ed25519_ssh_keypair_from_seed(kp.seed, "other-comment");
+    assert_eq!(kp.public_key, kp2.public_key);
+
+    // Verify the emitted PEM is accepted by real `ssh-keygen -y` if available on the host.
+    if let Ok(status) = Command::new("ssh-keygen").arg("-?").output() {
+        let _ = status;
+        let tmp_path = std::env::temp_dir().join(format!(
+            "groupcloud-ed25519-test-{}.key",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &kp.private_pem).expect("write pem");
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        let out = Command::new("ssh-keygen")
+            .args(["-y", "-f"])
+            .arg(&tmp_path)
+            .output()
+            .expect("run ssh-keygen -y");
+        let _ = std::fs::remove_file(&tmp_path);
+        assert!(
+            out.status.success(),
+            "ssh-keygen rejected our PEM: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let derived = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            validate_ssh_public_key(&derived).expect("ssh-keygen pubkey"),
+            kp.public_key
+        );
+    }
+}
+
+#[test]
+fn ssh_invite_codec_roundtrip_and_validation() {
+    let host_kp = generate_ed25519_ssh_keypair("cp-1");
+    let eph = generate_ed25519_ssh_keypair("invite");
+    let payload = InvitePayload::v1(
+        "mygroup",
+        vec![CpGatewayEndpoint {
+            host: "203.0.113.7".to_string(),
+            port: 22,
+            host_pubkey: Some(host_kp.public_key),
+        }],
+        eph.seed,
+    );
+    let encoded = encode_invite(&payload).expect("encode invite");
+    assert!(encoded.starts_with("gc1_"));
+    let decoded = decode_invite(&encoded).expect("decode invite");
+    assert_eq!(decoded, payload);
+
+    // Reject bad prefix, empty gateways, all-zero seed.
+    assert!(decode_invite("bad_1234").is_err());
+    let zero_seed = InvitePayload::v1(
+        "mygroup",
+        vec![CpGatewayEndpoint {
+            host: "203.0.113.7".to_string(),
+            port: 22,
+            host_pubkey: None,
+        }],
+        [0u8; 32],
+    );
+    assert!(encode_invite(&zero_seed).is_err());
 }
 
 #[test]

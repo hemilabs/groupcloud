@@ -1,5 +1,5 @@
 ---
-# Example inventory for a 1-node or 3-node groupcloud control plane.
+# Example inventory for a 1-node or 3-node groupcloud control plane (100% native WireGuard).
 # Control-plane nodes must sit in a single low-latency datacenter region (never at home).
 all:
   vars:
@@ -9,19 +9,12 @@ all:
     # Optional degraded-cluster alert webhook:
     # control_plane_alert_webhook_url: "https://hooks.example.com/groupcloud"
     control_plane_bootstrap_admin: "alice"
-    control_plane_bootstrap_admin_email: "alice@example.com"
     control_plane_bootstrap_admin_keys:
       - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyReplaceMe alice@laptop"
-    # Tailnet provider: "tailscale" (production SaaS) or "headscale" (local/CI E2E).
-    # Use a dedicated tailnet (or set control_plane_unmanaged_tailnet: true) because
-    # groupcloudd reconciles the tailnet ACL policy. The auth key MUST carry tag:groupcloud-cp
-    # when ACL management is enabled.
-    control_plane_tailnet_provider: "tailscale"
-    control_plane_tailscale_tailnet: "example.ts.net"
-    # Provide secrets via ansible-vault or --extra-vars:
-    # control_plane_tailscale_auth_key: "tskey-auth-..."
-    # control_plane_tailscale_client_id: "..."
-    # control_plane_tailscale_client_secret: "..."
+    # Native WireGuard overlay subnets (nodes and optional member WG peers stay disjoint):
+    control_plane_node_wg_subnet: "10.200.0.0/16"
+    control_plane_member_wg_subnet: "10.201.0.0/16"
+    control_plane_wg_port: 51820
     # Leave control_plane_local_bin_dir unset to fetch verified latest release binaries
     # from GitHub Releases, or point to a local build dir (e.g. "../target/release"):
     # control_plane_local_bin_dir: "../target/release"
@@ -32,10 +25,13 @@ all:
         cp-1:
           ansible_host: 203.0.113.10
           ansible_user: ubuntu
+          control_plane_wg_ip: 10.200.0.1
         # Add cp-2 and cp-3 for a 3-node HA embedded-etcd control plane:
         # cp-2:
         #   ansible_host: 203.0.113.11
         #   ansible_user: ubuntu
+        #   control_plane_wg_ip: 10.200.0.2
         # cp-3:
         #   ansible_host: 203.0.113.12
         #   ansible_user: ubuntu
+        #   control_plane_wg_ip: 10.200.0.3

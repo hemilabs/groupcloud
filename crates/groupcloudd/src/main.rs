@@ -4,23 +4,23 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::Duration;
-use clap::{Parser, Subcommand, ValueEnum};
-use groupcloud_tailnet::{
-    HeadscaleConfig, HeadscaleProvider, MockTailnetProvider, TailnetProvider, TailscaleConfig,
-    TailscaleSaasProvider,
+use clap::{Parser, Subcommand};
+use groupcloud_types::{
+    JoinToken, Lease, ManagedNode, Member, MemberInvite, WgPeer, DEFAULT_MEMBER_WG_SUBNET,
+    DEFAULT_NODE_WG_SUBNET, DEFAULT_STALE_DEVICE_DAYS, DEFAULT_WG_PORT,
 };
-use groupcloud_types::{JoinToken, Lease, ManagedNode, Member};
 use kube::config::Kubeconfig;
 use kube::{Client, Config, CustomResourceExt};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 use groupcloudd::gateway::{
-    fetch_authorized_keys, run_ssh_bridge, serve_unix_gateway, GatewayState,
+    fetch_authorized_keys, run_invite_enroll_bridge, run_ssh_bridge, serve_unix_gateway,
+    GatewayState,
 };
 use groupcloudd::k8s_proxy::K8sImpersonationProxy;
 use groupcloudd::node_api;
-use groupcloudd::service::{GroupcloudService, ServiceConfig};
+use groupcloudd::service::{ControlPlaneBootstrap, GroupcloudService, ServiceConfig};
 use groupcloudd::store::{KubeStateStore, MemoryStateStore, StateStore};
 
 #[derive(Debug, Parser)]
@@ -32,13 +32,6 @@ use groupcloudd::store::{KubeStateStore, MemoryStateStore, StateStore};
 struct Cli {
     #[command(subcommand)]
     command: Command,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum TailnetKind {
-    Tailscale,
-    Headscale,
-    Mock,
 }
 
 #[derive(Debug, Subcommand)]
@@ -53,12 +46,16 @@ enum Command {
         #[arg(default_value = "groupcloud")]
         _user: String,
     },
-    /// OpenSSH `ForceCommand` bridge invoked by sshd for authenticated members.
+    /// OpenSSH `ForceCommand` bridge invoked by sshd for authenticated members or single-use invites.
     SshBridge {
         #[arg(long, default_value = "/run/groupcloudd/gateway.sock")]
         socket: PathBuf,
         #[arg(long)]
-        member: String,
+        member: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        invite: Option<String>,
     },
     /// Print all groupcloud Kubernetes CRD manifests as multi-document YAML.
     PrintCrds,
@@ -118,46 +115,44 @@ struct ServeArgs {
         default_value = "/var/lib/groupcloudd/binaries"
     )]
     agent_binaries_dir: PathBuf,
-    #[arg(long, env = "GROUPCLOUD_TAILNET_PROVIDER", value_enum, default_value_t = TailnetKind::Mock)]
-    tailnet_provider: TailnetKind,
-    #[arg(long, env = "GROUPCLOUD_UNMANAGED_TAILNET", default_value_t = false)]
-    unmanaged_tailnet: bool,
-    #[arg(long, env = "GROUPCLOUD_TAILSCALE_TAILNET")]
-    tailscale_tailnet: Option<String>,
     #[arg(
         long,
-        env = "GROUPCLOUD_TAILSCALE_CLIENT_ID",
-        allow_hyphen_values = true
+        env = "GROUPCLOUD_NODE_WG_SUBNET",
+        default_value = DEFAULT_NODE_WG_SUBNET
     )]
-    tailscale_client_id: Option<String>,
+    node_wg_subnet: String,
     #[arg(
         long,
-        env = "GROUPCLOUD_TAILSCALE_CLIENT_SECRET",
-        allow_hyphen_values = true
+        env = "GROUPCLOUD_MEMBER_WG_SUBNET",
+        default_value = DEFAULT_MEMBER_WG_SUBNET
     )]
-    tailscale_client_secret: Option<String>,
-    #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_BASE")]
-    headscale_api_base: Option<String>,
-    #[arg(long, env = "GROUPCLOUD_HEADSCALE_LOGIN_SERVER")]
-    headscale_login_server: Option<String>,
-    #[arg(long, env = "GROUPCLOUD_HEADSCALE_API_KEY", allow_hyphen_values = true)]
-    headscale_api_key: Option<String>,
-    #[arg(long, env = "GROUPCLOUD_HEADSCALE_USER", default_value = "groupcloud")]
-    headscale_user: String,
+    member_wg_subnet: String,
+    #[arg(long, env = "GROUPCLOUD_WG_PORT", default_value_t = DEFAULT_WG_PORT)]
+    wg_port: u16,
+    #[arg(long, env = "GROUPCLOUD_CP_SSH_PORT", default_value_t = 22)]
+    cp_ssh_port: u16,
     #[arg(long, env = "GROUPCLOUD_BOOTSTRAP_ADMIN")]
     bootstrap_admin: Option<String>,
     #[arg(long, env = "GROUPCLOUD_BOOTSTRAP_ADMIN_KEY")]
     bootstrap_admin_key: Option<String>,
     #[arg(long, env = "GROUPCLOUD_BOOTSTRAP_ADMIN_KEY_FILE")]
     bootstrap_admin_key_file: Option<PathBuf>,
-    #[arg(long, env = "GROUPCLOUD_BOOTSTRAP_ADMIN_EMAIL")]
-    bootstrap_admin_email: Option<String>,
     #[arg(long, env = "GROUPCLOUD_CP_NODE_NAME")]
     cp_node_name: Option<String>,
     #[arg(long, env = "GROUPCLOUD_CP_SITE", default_value = "datacenter")]
     cp_site: String,
-    #[arg(long, env = "GROUPCLOUD_CP_TAILNET_IP")]
-    cp_tailnet_ip: Option<String>,
+    #[arg(long, env = "GROUPCLOUD_CP_WG_IP", alias = "cp-tailnet-ip")]
+    cp_wg_ip: Option<String>,
+    #[arg(long, env = "GROUPCLOUD_CP_WG_PUBKEY")]
+    cp_wg_pubkey: Option<String>,
+    #[arg(long, env = "GROUPCLOUD_CP_WG_PUBKEY_FILE")]
+    cp_wg_pubkey_file: Option<PathBuf>,
+    #[arg(long, env = "GROUPCLOUD_CP_PUBLIC_IP")]
+    cp_public_ip: Option<String>,
+    #[arg(long, env = "GROUPCLOUD_CP_SSH_HOST_PUBKEY")]
+    cp_ssh_host_pubkey: Option<String>,
+    #[arg(long, env = "GROUPCLOUD_CP_SSH_HOST_PUBKEY_FILE")]
+    cp_ssh_host_pubkey_file: Option<PathBuf>,
     #[arg(long, env = "GROUPCLOUD_CP_AGENT_TOKEN", allow_hyphen_values = true)]
     cp_agent_token: Option<String>,
     #[arg(long, env = "GROUPCLOUD_RECONCILE_INTERVAL_SECS", default_value_t = 10)]
@@ -166,6 +161,12 @@ struct ServeArgs {
     vanish_grace_secs: i64,
     #[arg(long, env = "GROUPCLOUD_MAX_LEASE_DAYS", default_value_t = 30)]
     max_lease_days: u32,
+    #[arg(
+        long,
+        env = "GROUPCLOUD_STALE_DEVICE_DAYS",
+        default_value_t = DEFAULT_STALE_DEVICE_DAYS
+    )]
+    stale_device_days: u32,
     #[arg(long, env = "GROUPCLOUD_ALERT_WEBHOOK_URL")]
     alert_webhook_url: Option<String>,
 }
@@ -179,9 +180,22 @@ async fn main() -> Result<()> {
             print!("{output}");
             Ok(())
         }
-        Command::SshBridge { socket, member } => {
+        Command::SshBridge {
+            socket,
+            member,
+            device,
+            invite,
+        } => {
             let orig = std::env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
-            let res = run_ssh_bridge(&socket, &member, &orig).await;
+            let res = if let Some(invite_id) = invite {
+                run_invite_enroll_bridge(&socket, &invite_id, &orig).await
+            } else if let Some(member_name) = member {
+                run_ssh_bridge(&socket, &member_name, device.as_deref(), &orig).await
+            } else {
+                Err(anyhow::anyhow!(
+                    "ssh-bridge requires either --member or --invite"
+                ))
+            };
             match res {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
@@ -196,6 +210,8 @@ async fn main() -> Result<()> {
                 JoinToken::crd(),
                 ManagedNode::crd(),
                 Lease::crd(),
+                MemberInvite::crd(),
+                WgPeer::crd(),
             ] {
                 println!("---\n{}", serde_yaml::to_string(&crd)?);
             }
@@ -205,58 +221,10 @@ async fn main() -> Result<()> {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "groupcloudd=info,groupcloud_tailnet=info".into()),
+                        .unwrap_or_else(|_| "groupcloudd=info,groupcloud_wg=info".into()),
                 )
                 .init();
             run_serve(*args).await
-        }
-    }
-}
-
-fn build_tailnet_provider(args: &ServeArgs) -> Result<(Arc<dyn TailnetProvider>, Vec<String>)> {
-    match args.tailnet_provider {
-        TailnetKind::Mock => Ok((
-            Arc::new(MockTailnetProvider::new(
-                args.headscale_login_server.clone(),
-            )),
-            vec![],
-        )),
-        TailnetKind::Tailscale => {
-            let tailnet = args
-                .tailscale_tailnet
-                .clone()
-                .context("--tailscale-tailnet required")?;
-            let cid = args
-                .tailscale_client_id
-                .clone()
-                .context("--tailscale-client-id required")?;
-            let csec = args
-                .tailscale_client_secret
-                .clone()
-                .context("--tailscale-client-secret required")?;
-            let provider = TailscaleSaasProvider::new(TailscaleConfig::new(tailnet, cid, csec))?;
-            Ok((Arc::new(provider), vec![]))
-        }
-        TailnetKind::Headscale => {
-            let api_base = args
-                .headscale_api_base
-                .clone()
-                .context("--headscale-api-base required")?;
-            let login_server = args
-                .headscale_login_server
-                .clone()
-                .unwrap_or_else(|| api_base.clone());
-            let api_key = args
-                .headscale_api_key
-                .clone()
-                .context("--headscale-api-key required")?;
-            let provider = HeadscaleProvider::new(HeadscaleConfig {
-                api_base,
-                login_server,
-                api_key,
-                user: args.headscale_user.clone(),
-            })?;
-            Ok((Arc::new(provider), vec![args.headscale_user.clone()]))
         }
     }
 }
@@ -277,6 +245,15 @@ fn validate_kube_config(cfg: &Config) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn read_opt_trimmed_file(val: Option<&str>, file: Option<&std::path::Path>) -> Option<String> {
+    if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+        return Some(v.trim().to_string());
+    }
+    file.and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 async fn run_serve(args: ServeArgs) -> Result<()> {
@@ -316,7 +293,6 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         (Arc::new(KubeStateStore::new(client)), proxy)
     };
 
-    let (tailnet, tag_owners) = build_tailnet_provider(&args)?;
     let svc_cfg = ServiceConfig {
         cluster_name: args.cluster_name.clone(),
         daemon_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -325,10 +301,13 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         k3s_join_token: k3s_token,
         k3s_install_url: args.k3s_install_url.clone(),
         agent_binaries_dir: args.agent_binaries_dir.clone(),
+        node_wg_subnet: args.node_wg_subnet.clone(),
+        member_wg_subnet: args.member_wg_subnet.clone(),
+        wg_port: args.wg_port,
+        cp_ssh_port: args.cp_ssh_port,
         max_lease_days: args.max_lease_days,
+        stale_device_days: args.stale_device_days,
         vanish_grace_period: Duration::seconds(args.vanish_grace_secs),
-        unmanaged_tailnet: args.unmanaged_tailnet,
-        tailnet_tag_owners: tag_owners,
         alert_webhook_url: args
             .alert_webhook_url
             .clone()
@@ -336,7 +315,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         ..ServiceConfig::default()
     };
 
-    let service = Arc::new(GroupcloudService::new(store, tailnet, svc_cfg));
+    let service = Arc::new(GroupcloudService::new(store, svc_cfg));
     service.ensure_crds().await?;
 
     if let Some(ref admin_user) = args.bootstrap_admin {
@@ -356,18 +335,50 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             );
         };
         service
-            .ensure_bootstrap_admin(admin_user, keys, args.bootstrap_admin_email.clone())
+            .ensure_bootstrap_admin(admin_user, keys, None)
             .await?;
     }
 
-    if let (Some(ref cp_name), Some(ref cp_ip), Some(ref cp_tok)) = (
-        &args.cp_node_name,
-        &args.cp_tailnet_ip,
-        &args.cp_agent_token,
-    ) {
+    if let (Some(ref cp_name), Some(ref cp_ip), Some(ref cp_tok)) =
+        (&args.cp_node_name, &args.cp_wg_ip, &args.cp_agent_token)
+    {
         let owner = args.bootstrap_admin.as_deref().unwrap_or("admin");
+        let wg_pubkey = read_opt_trimmed_file(
+            args.cp_wg_pubkey.as_deref(),
+            args.cp_wg_pubkey_file.as_deref(),
+        )
+        .unwrap_or_default();
+        let ssh_host_pubkey = read_opt_trimmed_file(
+            args.cp_ssh_host_pubkey.as_deref(),
+            args.cp_ssh_host_pubkey_file.as_deref(),
+        )
+        .or_else(|| {
+            std::fs::read_to_string("/etc/ssh/ssh_host_ed25519_key.pub")
+                .ok()
+                .and_then(|s| groupcloud_types::validate_ssh_public_key(&s).ok())
+        });
+        let public_ip = args
+            .cp_public_ip
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let wg_endpoint = public_ip
+            .as_ref()
+            .map(|ip| format!("{ip}:{}", args.wg_port));
+
         service
-            .ensure_control_plane_node(cp_name, owner, &args.cp_site, None, cp_ip, cp_tok)
+            .ensure_control_plane_node(ControlPlaneBootstrap {
+                node_name: cp_name.clone(),
+                owner: owner.to_string(),
+                site: args.cp_site.clone(),
+                region: None,
+                wg_ip: cp_ip.clone(),
+                wg_public_key: wg_pubkey,
+                public_ip,
+                wg_endpoint,
+                ssh_host_pubkey,
+                agent_token: cp_tok.clone(),
+            })
             .await?;
     }
 
@@ -412,7 +423,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         }
     });
 
-    // Tailnet-only internal node API HTTP listener.
+    // WireGuard-only internal node API HTTP listener.
     let listener = TcpListener::bind(args.node_listen)
         .await
         .with_context(|| format!("binding node API on {}", args.node_listen))?;
@@ -517,20 +528,13 @@ users:
 
     #[test]
     fn serve_leading_hyphen_secret_flags_parse() {
-        let hs_key = "-9GfZ81o2g.vai5h77w08V3oEqD6FIreg7Rr-c5Ft7w3I2igGCPMME";
         let cli = Cli::try_parse_from([
             "groupcloudd",
             "serve",
             "--enroll-url",
-            "http://100.64.0.1:8080",
+            "http://10.200.0.1:8443",
             "--k3s-token",
             "-k3s-token",
-            "--tailscale-client-id",
-            "-client-id",
-            "--tailscale-client-secret",
-            "-client-secret",
-            "--headscale-api-key",
-            hs_key,
             "--cp-agent-token",
             "-agent-token",
         ])
@@ -539,12 +543,6 @@ users:
             panic!("expected Command::Serve");
         };
         assert_eq!(args.k3s_token, "-k3s-token");
-        assert_eq!(args.tailscale_client_id.as_deref(), Some("-client-id"));
-        assert_eq!(
-            args.tailscale_client_secret.as_deref(),
-            Some("-client-secret")
-        );
-        assert_eq!(args.headscale_api_key.as_deref(), Some(hs_key));
         assert_eq!(args.cp_agent_token.as_deref(), Some("-agent-token"));
     }
 }

@@ -16,7 +16,7 @@ fn service_error_response(err: &ServiceError) -> Response {
         ServiceError::Forbidden(_) => StatusCode::FORBIDDEN,
         ServiceError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ServiceError::NotFound(_) => StatusCode::NOT_FOUND,
-        ServiceError::Store(_) | ServiceError::Tailnet(_) | ServiceError::Internal(_) => {
+        ServiceError::Store(_) | ServiceError::Wg(_) | ServiceError::Internal(_) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
     };
@@ -60,11 +60,8 @@ async fn agent_sync(
     }
 }
 
-async fn agent_binary(
-    State(svc): State<Arc<GroupcloudService>>,
-    Path(arch): Path<String>,
-) -> Response {
-    let (path, sha256) = match svc.read_agent_binary_info(&arch) {
+async fn serve_binary(info: Result<(std::path::PathBuf, String), ServiceError>) -> Response {
+    let (path, sha256) = match info {
         Ok(info) => info,
         Err(err) => return service_error_response(&err),
     };
@@ -82,19 +79,34 @@ async fn agent_binary(
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("failed reading agent binary: {e}") })),
+            Json(json!({ "error": format!("failed reading binary: {e}") })),
         )
             .into_response(),
     }
 }
 
-/// Builds the Axum router for the tailnet-only internal node API (`/healthz`, `/enroll`,
-/// `/agent/sync`, `/agent/binary/{arch}`).
+async fn agent_binary(
+    State(svc): State<Arc<GroupcloudService>>,
+    Path(arch): Path<String>,
+) -> Response {
+    serve_binary(svc.read_agent_binary_info(&arch)).await
+}
+
+async fn daemon_binary(
+    State(svc): State<Arc<GroupcloudService>>,
+    Path(arch): Path<String>,
+) -> Response {
+    serve_binary(svc.read_daemon_binary_info(&arch)).await
+}
+
+/// Builds the Axum router for the `WireGuard`-only internal node API (`/healthz`, `/enroll`,
+/// `/agent/sync`, `/agent/binary/{arch}`, `/daemon/binary/{arch}`).
 pub fn router(service: Arc<GroupcloudService>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/enroll", post(enroll))
         .route("/agent/sync", post(agent_sync))
         .route("/agent/binary/{arch}", get(agent_binary))
+        .route("/daemon/binary/{arch}", get(daemon_binary))
         .with_state(service)
 }

@@ -1,35 +1,42 @@
 #!/usr/bin/env python3
-"""Tier 3 E2E test: Rootless QEMU/KVM multi-VM cluster + ephemeral Headscale.
+"""Tier 3 E2E test: Rootless QEMU/KVM multi-VM cluster + 100% native Linux kernel WireGuard.
 
 Boots two real Ubuntu 24.04 LTS KVM VMs (cp-1 and worker-1) with NoCloud seed ISOs
-over a rootless QEMU SLIRP + multicast L2 LAN, backed by an ephemeral Headscale
-container acting as the Tailscale control server.
+over a rootless QEMU SLIRP + multicast L2 LAN (zero Headscale, zero Tailscale, zero Docker).
 
 End-to-end assertions:
 1. Zero-Ansible `gcl clu init` generates a secret-free Stage-1 cloud-init zipfile
    which runs on `cp-1`, followed by `gcl clu finish ubuntu@127.0.0.1` over plain
-   SSH (Tailscale/Headscale, floating k3s server, groupcloudd, live gateway
-   verification gate prior to lockdown, hardened sshd, gc-admin recovery user,
-   nftables, unattended-upgrades, groupcloud-agent, and automatic local CLI config).
-2. Real `gcl` CLI authenticates as admin `alice` using auto-saved config and adds
+   SSH (native kernel WireGuard `wg0`, floating k3s server, groupcloudd, live gateway
+   verification gate prior to lockdown, public key-only sshd, gc-admin recovery user,
+   nftables with unidirectional 10.201.0.0/16 drop, unattended-upgrades, groupcloud-agent,
+   and automatic local CLI config).
+2. Real `gcl` CLI authenticates as admin `alice` using auto-saved config, verifies
+   `gcl doctor` WireGuard mesh checks, mints a single-use `gc1_...` invite, and adds
    non-admin `bob`.
-3. `bob` mints a single-use worker bundle (`gcl node init --site home`), extracts
-   `cloud-init.sh`, and runs it verbatim on fresh `worker-1` (hardening, SSH
-   disabled, nftables, Tailscale join, `/enroll`, SHA-256 verified `groupcloud-agent`,
-   `k3s-agent`).
-4. `worker-1` joins k3s Ready with `groupcloud.io/owner=bob` and `groupcloud.io/site=home`.
-5. Security invariant: `worker-1` refuses TCP port 22 by default (no SSH listening).
-6. Dev lease (`gcl lease create --own --days 1`): `bob` connects via plain `ssh`
-   and `scp` over WireGuard to `bob@<worker-tailnet-ip>`, verifies consistent UID and
-   that `sudo -n true` fails (non-root).
-7. Lease release (`gcl lease release`): `worker-1` closes SSH again (port 22
-   refused) and wipes `bob`'s account and home directory.
-8. Admin privileged lease (`--admin`): `alice` checks out a privileged lease on `worker-1`,
+3. `bob` mints a single-use datacenter worker bundle (`gcl node init --site dc-e2e`),
+   extracts `cloud-init.sh`, and runs it verbatim on fresh `worker-1` (hardening, SSH
+   disabled, nftables, native kernel `wg0` handshake with `cp-1`, `/enroll` over `wg0`,
+   SHA-256 verified `groupcloud-agent`, `k3s-agent` over `wg0`).
+4. `worker-1` joins k3s Ready with `groupcloud.io/owner=bob` and `groupcloud.io/site=dc-e2e`,
+   and real kernel `wg show wg0` on `cp-1` confirms peer handshake.
+5. Security invariant: `worker-1` refuses TCP port 22 on BOTH its LAN/public IP and its
+   `wg0` IP by default (sshd stopped and nftables `lease_ssh` chain empty).
+6. Optional member OS-level WireGuard (`gcl wg enroll` / `gcl wg revoke`): confirms `cp-1`'s
+   live kernel `wg0` reconciles `bob`'s `10.201.0.1/32` peer and removes it on revoke, and
+   confirms nftables enforces unidirectional `10.201.0.0/16` drop.
+7. Dev lease (`gcl lease create --days 1` defaulting to public datacenter worker): verifies
+   managed `ssh_config` (`dev.gc` + `HostKeyAlias worker-1.gc`) and `known_hosts`; `bob`
+   connects via plain `ssh` and `scp` to `bob@192.168.77.11` (public `lease_ssh`) and
+   `bob@<worker-wg-ip>`, verifies consistent UID and that `sudo -n true` fails (non-root).
+8. Lease release (`gcl lease release`): `worker-1` flushes `lease_ssh`, stops `sshd` (port 22
+   refused on both public and WG IPs), and wipes `bob`'s account and home directory.
+9. Admin privileged lease (`--admin`): `alice` checks out a privileged lease on `worker-1`,
    runs `sudo id` successfully, verifies `bob` and `/home/bob` are gone, and verifies
-   offline lease expiry wipes an expired lease even when `groupcloudd` is stopped.
-9. Standing `gc-admin` recovery SSH on `cp-1` still succeeds while `groupcloudd` is stopped.
-10. Self-cleaning: tears down QEMU VMs, Headscale container, proxy, and temp dirs on exit
-    or SIGINT/SIGTERM.
+   offline lease expiry wipes an expired lease and closes public + WG port 22 even when
+   `groupcloudd` is stopped.
+10. Standing `gc-admin` recovery SSH on `cp-1` still succeeds while `groupcloudd` is stopped.
+11. Self-cleaning: tears down QEMU VMs and temp dirs on exit or SIGINT/SIGTERM.
 """
 
 from __future__ import annotations
@@ -55,7 +62,9 @@ VM_IMAGE_URL = os.environ.get(
     "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
 )
 VM_IMAGE_NAME = os.environ.get("GROUPCLOUD_VM_IMAGE_NAME", "noble-server-cloudimg-amd64.img")
-HEADSCALE_IMAGE = os.environ.get("GROUPCLOUD_HEADSCALE_IMAGE", "headscale/headscale:0.23.0")
+
+CP_LAN_IP = "192.168.77.10"
+WORKER_LAN_IP = "192.168.77.11"
 
 
 def log(msg: str) -> None:
@@ -111,6 +120,8 @@ def wait_for_ssh(
                 "-o",
                 "BatchMode=yes",
                 "-o",
+                "IdentitiesOnly=yes",
+                "-o",
                 "StrictHostKeyChecking=no",
                 "-o",
                 "UserKnownHostsFile=/dev/null",
@@ -146,6 +157,8 @@ def ssh_exec(
             "ssh",
             "-o",
             "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
@@ -249,20 +262,16 @@ users:
 
 
 class CleanupRegistry:
-    """Guarantees every QEMU VM, Headscale container, background process, and temp dir is removed."""
+    """Guarantees every QEMU VM, background process, and temp dir is removed."""
 
     def __init__(self) -> None:
         self.procs: list[subprocess.Popen[Any]] = []
-        self.containers: list[str] = []
         self.temp_dirs: list[Path] = []
         self._cleaned = False
 
     def register_proc(self, proc: subprocess.Popen[Any]) -> subprocess.Popen[Any]:
         self.procs.append(proc)
         return proc
-
-    def register_container(self, name: str) -> None:
-        self.containers.append(name)
 
     def register_tempdir(self, path: Path) -> Path:
         self.temp_dirs.append(path)
@@ -283,13 +292,6 @@ class CleanupRegistry:
                         proc.wait(timeout=3)
                     except Exception:  # noqa: BLE001
                         pass
-        for cname in reversed(self.containers):
-            subprocess.run(
-                ["docker", "rm", "-f", cname],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
         for d in reversed(self.temp_dirs):
             shutil.rmtree(d, ignore_errors=True)
 
@@ -349,166 +351,16 @@ def spawn_vm(
     return serial_log
 
 
-def start_headscale(
-    cleanup: CleanupRegistry, work_dir: Path
-) -> tuple[str, int, str, str]:
-    hs_port = find_free_port()
-    hs_dir = work_dir / "headscale"
-    hs_cfg_dir = hs_dir / "config"
-    hs_data_dir = hs_dir / "data"
-    hs_cfg_dir.mkdir(parents=True, exist_ok=True)
-    hs_data_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(hs_data_dir, 0o777)
-
-    # Minimal local DERPMap required by Headscale 0.23; VMs communicate directly peer-to-peer
-    # over the shared QEMU multicast L2 LAN (192.168.77.0/24).
-    (hs_cfg_dir / "derp.yaml").write_text(
-        """regions:
-  900:
-    regionid: 900
-    regioncode: local
-    regionname: LocalE2E
-    nodes:
-      - name: 900a
-        regionid: 900
-        hostname: 10.0.2.2
-        ipv4: 10.0.2.2
-        stunport: 3478
-        stunonly: true
-""",
-        encoding="utf-8",
-    )
-
-    # Initial permissive policy (groupcloudd reconciler takes over ACLs once started).
-    (hs_cfg_dir / "config.yaml").write_text(
-        f"""server_url: http://10.0.2.2:{hs_port}
-listen_addr: 0.0.0.0:8080
-metrics_listen_addr: 127.0.0.1:9090
-grpc_listen_addr: 127.0.0.1:50443
-grpc_allow_insecure: false
-noise:
-  private_key_path: /var/lib/headscale/noise_private.key
-prefixes:
-  v4: 100.64.0.0/10
-  v6: fd7a:115c:a1e0::/48
-  allocation: sequential
-derp:
-  server:
-    enabled: false
-  urls: []
-  paths:
-    - /etc/headscale/derp.yaml
-  auto_update_enabled: false
-disable_check_updates: true
-ephemeral_node_inactivity_timeout: 30m
-database:
-  type: sqlite
-  sqlite:
-    path: /var/lib/headscale/db.sqlite
-dns:
-  magic_dns: false
-  base_domain: groupcloud.local
-policy:
-  mode: database
-log:
-  level: info
-""",
-        encoding="utf-8",
-    )
-
-    hs_name = f"groupcloud-e2e-headscale-{os.getpid()}"
-    cleanup.register_container(hs_name)
-    log(f"Starting ephemeral Headscale container {hs_name} on 127.0.0.1:{hs_port}...")
-    run_cmd(
-        [
-            "docker",
-            "run",
-            "-d",
-            "--rm",
-            "--name",
-            hs_name,
-            "-p",
-            f"0.0.0.0:{hs_port}:8080",
-            "-v",
-            f"{hs_cfg_dir}:/etc/headscale:ro",
-            "-v",
-            f"{hs_data_dir}:/var/lib/headscale",
-            HEADSCALE_IMAGE,
-            "serve",
-        ]
-    )
-
-    # Wait for Headscale CLI readiness.
-    deadline = time.monotonic() + 45.0
-    while time.monotonic() < deadline:
-        res = run_cmd(["docker", "exec", hs_name, "headscale", "users", "list"], check=False)
-        if res.returncode == 0:
-            break
-        time.sleep(1.0)
-    else:
-        raise TimeoutError("Headscale did not become ready")
-
-    run_cmd(["docker", "exec", hs_name, "headscale", "users", "create", "groupcloud"])
-    api_key = run_cmd(
-        ["docker", "exec", hs_name, "headscale", "apikeys", "create", "--expiration", "2h"]
-    ).stdout.strip().splitlines()[-1].strip()
-
-    # Apply initial policy declaring tagOwners so preauth keys with tag:groupcloud-cp/node succeed.
-    initial_policy = json.dumps(
-        {
-            "groups": {"group:members": ["groupcloud"], "group:admins": ["groupcloud"]},
-            "tagOwners": {
-                "tag:groupcloud-cp": ["groupcloud"],
-                "tag:groupcloud-node": ["groupcloud"],
-            },
-            "acls": [
-                {
-                    "action": "accept",
-                    "src": ["tag:groupcloud-cp", "tag:groupcloud-node"],
-                    "dst": ["tag:groupcloud-cp:*", "tag:groupcloud-node:*"],
-                }
-            ],
-        }
-    )
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{hs_port}/api/v1/policy",
-        data=json.dumps({"policy": initial_policy}).encode("utf-8"),
-        method="PUT",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=10.0) as resp:
-        assert resp.status == 200
-
-    cp_auth_out = run_cmd(
-        [
-            "docker",
-            "exec",
-            hs_name,
-            "headscale",
-            "preauthkeys",
-            "create",
-            "--user",
-            "groupcloud",
-            "--tags",
-            "tag:groupcloud-cp",
-            "--expiration",
-            "1h",
-            "-o",
-            "json",
-        ]
-    ).stdout
-    cp_auth_key = json.loads(cp_auth_out)["key"]
-    return hs_name, hs_port, api_key, cp_auth_key
-
-
 def main() -> int:
     cleanup = CleanupRegistry()
+    cp_serial = Path("/nonexistent")
+    worker_serial = Path("/nonexistent")
+    cp_ssh_port = 0
+    alice_key = Path("/nonexistent")
+    boot_key = Path("/nonexistent")
 
     def _on_signal(signum: int, _frame: Any) -> None:
-        log(f"received signal {signum}, cleaning up VMs and containers...")
+        log(f"received signal {signum}, cleaning up VMs...")
         cleanup.cleanup()
         sys.exit(128 + signum)
 
@@ -516,7 +368,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
 
     try:
-        for tool in ("qemu-system-x86_64", "qemu-img", "xorriso", "docker", "kubectl"):
+        for tool in ("qemu-system-x86_64", "qemu-img", "xorriso"):
             if shutil.which(tool) is None:
                 raise RuntimeError(f"required tool not found in PATH: {tool}")
 
@@ -539,11 +391,7 @@ def main() -> int:
         boot_pub = (tmp / "boot_ed25519.pub").read_text(encoding="utf-8").strip()
         alice_pub = (tmp / "alice_ed25519.pub").read_text(encoding="utf-8").strip()
 
-        # 3. Start ephemeral Headscale.
-        _hs_name, hs_port, hs_api_key, cp_auth_key = start_headscale(cleanup, tmp)
-        hs_vm_url = f"http://10.0.2.2:{hs_port}"
-
-        # 4. Build NoCloud ISOs and boot cp-1 + worker-1 VMs on rootless QEMU KVM.
+        # 3. Build NoCloud ISOs and boot cp-1 + worker-1 VMs on rootless QEMU KVM.
         cp_ssh_port = find_free_port()
         worker_ssh_port = find_free_port()
         mcast_port = find_free_port()
@@ -554,14 +402,14 @@ def main() -> int:
             cp_iso,
             instance_id="gc-cp-1",
             hostname="cp-1",
-            lan_ip_cidr="192.168.77.10/24",
+            lan_ip_cidr=f"{CP_LAN_IP}/24",
             bootstrap_pubkey=alice_pub,
         )
         make_nocloud_iso(
             worker_iso,
             instance_id="gc-worker-1",
             hostname="worker-1",
-            lan_ip_cidr="192.168.77.11/24",
+            lan_ip_cidr=f"{WORKER_LAN_IP}/24",
             bootstrap_pubkey=boot_pub,
         )
 
@@ -597,11 +445,15 @@ def main() -> int:
         wait_for_ssh("127.0.0.1", worker_ssh_port, "root", boot_key, timeout=180.0)
         log("Both Ubuntu KVM VMs booted and SSH bootstrap ready.")
 
-        # 5. Bootstrap cp-1 using zero-Ansible `gcl clu init` -> Stage-1 cloud-init -> `gcl clu finish`!
+        # 4. Bootstrap cp-1 using zero-Ansible `gcl clu init` -> Stage-1 cloud-init -> `gcl clu finish`!
         clu_zip = tmp / "groupcloud-clu-init.zip"
         pending_state = tmp / "pending-cluster.json"
-        alice_cfg = tmp / "alice.json"
-        bob_cfg = tmp / "bob.json"
+        alice_dir = tmp / "alice"
+        bob_dir = tmp / "bob"
+        alice_dir.mkdir(parents=True, exist_ok=True)
+        bob_dir.mkdir(parents=True, exist_ok=True)
+        alice_cfg = alice_dir / "config.json"
+        bob_cfg = bob_dir / "config.json"
         ssh_opts = [
             "--ssh-arg=-o",
             "--ssh-arg=StrictHostKeyChecking=no",
@@ -625,18 +477,8 @@ def main() -> int:
                 "cp-1",
                 "--admin",
                 "alice",
-                "--email",
-                "groupcloud",
                 "--ssh-key-file",
                 f"{alice_key}.pub",
-                "--tailnet-provider",
-                "headscale",
-                "--tailnet-login-server",
-                hs_vm_url,
-                "--headscale-api-base",
-                hs_vm_url,
-                "--headscale-user",
-                "groupcloud",
                 "--release-base-url",
                 "",
                 "--output",
@@ -651,8 +493,6 @@ def main() -> int:
             assert zf.testzip() is None, "clu init zip CRC check failed"
             assert zf.namelist() == ["cloud-init.sh", "README.txt"], zf.namelist()
             cp_prep_script = zf.read("cloud-init.sh").decode("utf-8")
-        assert cp_auth_key not in cp_prep_script, "Stage-1 cloud-init must be secret-free"
-        assert hs_api_key not in cp_prep_script, "Stage-1 cloud-init must be secret-free"
 
         log("Running Stage-1 secret-free cloud-init.sh on cp-1...")
         ssh_exec(
@@ -664,7 +504,7 @@ def main() -> int:
             input_text=cp_prep_script,
         )
 
-        log("Running `gcl clu finish ubuntu@127.0.0.1` (zero Ansible, live gateway check + lockdown)...")
+        log("Running `gcl clu finish ubuntu@127.0.0.1` (native kernel WireGuard + live gateway check + lockdown)...")
         run_cmd(
             [
                 str(groupcloud_bin),
@@ -681,33 +521,50 @@ def main() -> int:
                 "ubuntu@127.0.0.1",
                 "--port",
                 str(cp_ssh_port),
+                "--cp-public-ip",
+                CP_LAN_IP,
                 "--state-file",
                 str(pending_state),
                 "--local-bin-dir",
                 str(bin_dir),
-                # Permit the QEMU SLIRP management channel (10.0.2.15:22) so the host
-                # test driver can invoke gcl CLI & gc-admin recovery SSH.
-                "--extra-ssh-listen",
-                "10.0.2.15",
+                # Exempt QEMU SLIRP test driver channel from the 15/min public SSH rate limit.
                 "--extra-nft-rule",
                 "ip saddr 10.0.2.0/24 tcp dport 22 accept",
-                "--extra-nft-rule",
-                "ip saddr 192.168.77.0/24 accept",
                 *ssh_opts,
                 "--non-interactive",
-            ],
-            env={
-                "GROUPCLOUD_TAILSCALE_AUTH_KEY": cp_auth_key,
-                "GROUPCLOUD_HEADSCALE_API_KEY": hs_api_key,
-            },
+            ]
         )
-        log("`gcl clu finish` bootstrapped and locked down cp-1 successfully!")
+        log("`gcl clu finish` bootstrapped and locked down cp-1 with native WireGuard wg0!")
 
-        # 6. Verify auto-saved alice CLI config works immediately without a separate `gcl init`.
-        st_out = run_cmd([str(groupcloud_bin), "--config", str(alice_cfg), "--json", "status"]).stdout
-        st_json = json.loads(st_out)
+        # 5. Verify auto-saved alice CLI config works immediately without a separate `gcl init`.
+        st_json = json.loads(
+            run_cmd([str(groupcloud_bin), "--config", str(alice_cfg), "--json", "status"]).stdout
+        )
         assert st_json["cluster_name"] == "kvm-e2e", st_json
         assert st_json["caller"] == "alice", st_json
+
+        doc_json = json.loads(
+            run_cmd([str(groupcloud_bin), "--config", str(alice_cfg), "--json", "doctor"]).stdout
+        )
+        assert "healthy" in doc_json and isinstance(doc_json.get("findings"), list), doc_json
+
+        # Verify single-use invite minting encodes CP-1's real host key and endpoint.
+        inv_json = json.loads(
+            run_cmd(
+                [str(groupcloud_bin), "--config", str(alice_cfg), "--json", "member", "invite", "carol"]
+            ).stdout
+        )
+        assert inv_json["invite_string"].startswith("gc1_"), inv_json
+        run_cmd(
+            [
+                str(groupcloud_bin),
+                "--config",
+                str(alice_cfg),
+                "member",
+                "invite-revoke",
+                inv_json["invite_id"],
+            ]
+        )
 
         # Alice adds non-admin member bob.
         run_cmd(
@@ -720,8 +577,6 @@ def main() -> int:
                 "bob",
                 "--ssh-key-file",
                 f"{bob_key}.pub",
-                "--email",
-                "groupcloud",
             ]
         )
         run_cmd(
@@ -740,7 +595,7 @@ def main() -> int:
             ]
         )
 
-        # 7. Bob runs `gcl node init` to mint a worker zipfile and executes cloud-init.sh on worker-1!
+        # 6. Bob runs `gcl node init --site dc-e2e` and executes cloud-init.sh verbatim on worker-1!
         worker_zip = tmp / "worker-1.zip"
         run_cmd(
             [
@@ -750,7 +605,7 @@ def main() -> int:
                 "node",
                 "init",
                 "--site",
-                "home",
+                "dc-e2e",
                 "--region",
                 "us",
                 "--name",
@@ -763,9 +618,8 @@ def main() -> int:
             assert zf.testzip() is None, "node init zip CRC check failed"
             assert zf.namelist() == ["cloud-init.sh", "README.txt"], zf.namelist()
             join_script = zf.read("cloud-init.sh").decode("utf-8")
-        log("Running rendered join script verbatim on worker-1 (hardening, Tailscale, enroll, k3s-agent)...")
-        # Run join script in its own systemd unit so stopping ssh.service in Step 2 never kills it,
-        # and tee output to /dev/ttyS0 (worker-1-serial.log) for diagnostics.
+
+        log("Running rendered WireGuard join script verbatim on worker-1 (hardening, wg0, enroll, k3s-agent)...")
         ssh_exec(
             "127.0.0.1",
             worker_ssh_port,
@@ -775,8 +629,9 @@ def main() -> int:
             input_text=join_script,
         )
 
-        # Wait for worker-1 to enroll and report Active via groupcloud-agent heartbeat!
-        worker_ip = ""
+        # Wait for worker-1 to handshake over kernel wg0, enroll, and report Active!
+        worker_wg_ip = ""
+        worker_public_ip = ""
         deadline = time.monotonic() + 240.0
         last_poll_err = ""
         while time.monotonic() < deadline:
@@ -788,7 +643,10 @@ def main() -> int:
                 nodes = json.loads(res.stdout)
                 w = next((n for n in nodes if n["node_name"] == "worker-1"), None)
                 if w and w["phase"] == "Active" and w["ready"]:
-                    worker_ip = w["tailnet_ip"]
+                    worker_wg_ip = w["tailnet_ip"]
+                    worker_public_ip = w.get("public_ip") or ""
+                    assert w.get("behind_nat") is False, w
+                    assert worker_public_ip == WORKER_LAN_IP, f"expected public_ip {WORKER_LAN_IP}, got {w}"
                     break
             else:
                 err_msg = (res.stderr or res.stdout).strip()
@@ -796,9 +654,23 @@ def main() -> int:
                     log(f"node list poll rc={res.returncode}: {err_msg}")
                     last_poll_err = err_msg
             time.sleep(4.0)
-        if not worker_ip:
-            raise TimeoutError("worker-1 did not reach Active state within timeout")
-        log(f"worker-1 joined tailnet ({worker_ip}) and reached Active state!")
+        if not worker_wg_ip:
+            raise TimeoutError("worker-1 did not reach Active state over native WireGuard within timeout")
+        log(f"worker-1 joined kernel WireGuard mesh (wg0={worker_wg_ip}, lan/public={worker_public_ip}) and reached Active!")
+
+        # Verify real kernel WireGuard handshake on cp-1!
+        wg_dump = ssh_exec(
+            "127.0.0.1",
+            cp_ssh_port,
+            "gc-admin",
+            alice_key,
+            "sudo wg show wg0 latest-handshakes",
+        ).stdout
+        assert any(
+            len(line.split()) >= 2 and int(line.split()[1]) > 0
+            for line in wg_dump.strip().splitlines()
+        ), f"expected active WireGuard handshake on cp-1 wg0, got:\n{wg_dump}"
+        log("Real Linux kernel WireGuard handshake verified on cp-1 wg0!")
 
         # Wait for k3s node worker-1 to be Ready and carry owner/site labels!
         deadline = time.monotonic() + 120.0
@@ -816,25 +688,93 @@ def main() -> int:
                 labels = nobj.get("metadata", {}).get("labels", {})
                 conds = nobj.get("status", {}).get("conditions", [])
                 ready = any(c["type"] == "Ready" and c["status"] == "True" for c in conds)
-                if ready and labels.get("groupcloud.io/owner") == "bob" and labels.get("groupcloud.io/site") == "home":
+                if ready and labels.get("groupcloud.io/owner") == "bob" and labels.get("groupcloud.io/site") == "dc-e2e":
                     break
             time.sleep(3.0)
         else:
             raise TimeoutError("worker-1 did not become Ready with owner/site labels in k3s")
-        log("k3s confirmed worker-1 is Ready with groupcloud.io/owner=bob and groupcloud.io/site=home!")
+        log("k3s confirmed worker-1 is Ready over wg0 with groupcloud.io/owner=bob and groupcloud.io/site=dc-e2e!")
 
-        # 8. Invariant check: worker-1 listens on NO SSH port by default!
-        probe_closed = ssh_exec(
+        # 7. Security invariant: worker-1 listens on NO SSH port by default on BOTH LAN/public IP and wg0 IP!
+        for target_ip in (worker_public_ip, worker_wg_ip):
+            probe_closed = ssh_exec(
+                "127.0.0.1",
+                cp_ssh_port,
+                "gc-admin",
+                alice_key,
+                f"python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex((\"{target_ip}\",22))!=0 else 1)'",
+            )
+            assert probe_closed.returncode == 0, f"expected {target_ip}:22 closed by default"
+        log("Security invariant verified: worker-1 port 22 is CLOSED by default on both public and wg0 IPs!")
+
+        # 8. Optional member WireGuard enrollment + live CP kernel wg0 reconciliation + nftables isolation!
+        bob_wg_conf = bob_dir / "wg-bob.conf"
+        wg_enr = json.loads(
+            run_cmd(
+                [
+                    str(groupcloud_bin),
+                    "--config",
+                    str(bob_cfg),
+                    "--json",
+                    "wg",
+                    "enroll",
+                    "--device",
+                    "bob-laptop",
+                    "--output",
+                    str(bob_wg_conf),
+                ]
+            ).stdout
+        )
+        bob_wg_ip = wg_enr["wg_ip"]
+        assert bob_wg_ip.startswith("10.201."), wg_enr
+        wg_conf_txt = bob_wg_conf.read_text(encoding="utf-8")
+        assert f"{CP_LAN_IP}:51820" in wg_conf_txt and "10.200.0.0/16" in wg_conf_txt, wg_conf_txt
+
+        # Confirm groupcloud-agent on cp-1 reconciled bob's 10.201.0.x/32 peer into kernel wg0!
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            allowed_ips_out = ssh_exec(
+                "127.0.0.1",
+                cp_ssh_port,
+                "gc-admin",
+                alice_key,
+                "sudo wg show wg0 allowed-ips",
+            ).stdout
+            if f"{bob_wg_ip}/32" in allowed_ips_out:
+                break
+            time.sleep(2.0)
+        else:
+            raise TimeoutError(f"cp-1 kernel wg0 did not receive member WG peer {bob_wg_ip}/32")
+
+        # Confirm unidirectional nftables rule drops node/pod-initiated traffic to 10.201.0.0/16!
+        nft_out = ssh_exec(
             "127.0.0.1",
             cp_ssh_port,
             "gc-admin",
             alice_key,
-            f"python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex((\"{worker_ip}\",22))!=0 else 1)'",
-        )
-        assert probe_closed.returncode == 0
-        log("Security invariant verified: worker-1 port 22 is CLOSED by default!")
+            "sudo nft list table inet groupcloud_filter",
+        ).stdout
+        assert "10.201.0.0/16" in nft_out and "drop" in nft_out, nft_out
 
-        # 9. Dev lease: bob checks out a non-root lease on worker-1, connects via plain ssh/scp over WireGuard!
+        # Revoke bob's optional WG peer and confirm cp-1 kernel wg0 removes it!
+        run_cmd([str(groupcloud_bin), "--config", str(bob_cfg), "wg", "revoke", "bob-laptop"])
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            allowed_ips_out = ssh_exec(
+                "127.0.0.1",
+                cp_ssh_port,
+                "gc-admin",
+                alice_key,
+                "sudo wg show wg0 allowed-ips",
+            ).stdout
+            if f"{bob_wg_ip}/32" not in allowed_ips_out:
+                break
+            time.sleep(2.0)
+        else:
+            raise TimeoutError(f"cp-1 kernel wg0 did not remove revoked member WG peer {bob_wg_ip}/32")
+        log("Optional member WireGuard peer live kernel reconciliation + nftables isolation + revocation verified!")
+
+        # 9. Dev lease: bob checks out a default non-root lease (auto-picks public datacenter worker-1)!
         lease = json.loads(
             run_cmd(
                 [
@@ -844,7 +784,6 @@ def main() -> int:
                     "--json",
                     "lease",
                     "create",
-                    "--own",
                     "--days",
                     "1",
                 ]
@@ -852,10 +791,19 @@ def main() -> int:
         )
         lease_name = lease["lease_name"]
         bob_uid = lease["uid"]
-        log(f"Created dev lease {lease_name} (uid={bob_uid}); waiting for worker-1 sshd activation...")
+        assert lease["node_name"] == "worker-1", lease
+        assert lease.get("public_ip") == WORKER_LAN_IP, lease
 
-        # Copy bob's private key temporarily to gc-admin's /tmp on cp-1 so we can test direct WireGuard ssh/scp
-        # from cp-1 -> worker-1 over the real tailscale0 WireGuard tunnel.
+        # Verify managed ssh_config + known_hosts written for bob!
+        bob_ssh_cfg = (bob_dir / "ssh_config").read_text(encoding="utf-8")
+        bob_known_hosts = (bob_dir / "known_hosts").read_text(encoding="utf-8")
+        assert "Host dev.gc" in bob_ssh_cfg and "HostKeyAlias worker-1.gc" in bob_ssh_cfg, bob_ssh_cfg
+        assert WORKER_LAN_IP in bob_ssh_cfg, bob_ssh_cfg
+        assert "worker-1.gc ssh-ed25519" in bob_known_hosts, bob_known_hosts
+        log(f"Created public dev lease {lease_name} (uid={bob_uid}) + verified managed ssh_config/known_hosts!")
+
+        # Copy bob/alice private keys temporarily to cp-1 /tmp so we can run plain ssh & scp to worker-1
+        # over BOTH the public/LAN interface (192.168.77.11 via nftables lease_ssh) AND wg0!
         bob_priv = bob_key.read_text(encoding="utf-8")
         alice_priv = alice_key.read_text(encoding="utf-8")
         ssh_exec(
@@ -882,22 +830,31 @@ def main() -> int:
                 cp_ssh_port,
                 "gc-admin",
                 alice_key,
-                f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i /tmp/e2e_bob_key bob@{worker_ip} 'id -u'",
+                f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i /tmp/e2e_bob_key bob@{worker_public_ip} 'id -u'",
                 check=False,
             )
             if res.returncode == 0 and res.stdout.strip() == str(bob_uid):
                 break
             time.sleep(2.0)
         else:
-            raise TimeoutError("bob could not SSH into leased worker-1 over WireGuard")
+            raise TimeoutError("bob could not SSH into leased worker-1 over public/LAN interface")
 
-        # Verify bob is NON-ROOT (sudo fails) and scp works!
+        # Also verify wg0 SSH works, bob is NON-ROOT (sudo fails), and scp works!
+        wg_uid = ssh_exec(
+            "127.0.0.1",
+            cp_ssh_port,
+            "gc-admin",
+            alice_key,
+            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_bob_key bob@{worker_wg_ip} 'id -u'",
+        ).stdout.strip()
+        assert wg_uid == str(bob_uid), wg_uid
+
         sudo_check = ssh_exec(
             "127.0.0.1",
             cp_ssh_port,
             "gc-admin",
             alice_key,
-            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_bob_key bob@{worker_ip} 'sudo -n true'",
+            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_bob_key bob@{worker_public_ip} 'sudo -n true'",
             check=False,
         )
         assert sudo_check.returncode != 0, "non-root dev lease must NOT have sudo!"
@@ -906,11 +863,11 @@ def main() -> int:
             cp_ssh_port,
             "gc-admin",
             alice_key,
-            f"echo hello-groupcloud >/tmp/e2e_test.txt && scp -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_bob_key /tmp/e2e_test.txt bob@{worker_ip}:~/hello.txt",
+            f"echo hello-groupcloud >/tmp/e2e_test.txt && scp -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_bob_key /tmp/e2e_test.txt bob@{worker_public_ip}:~/hello.txt",
         )
-        log("Direct WireGuard ssh + scp verified for bob (consistent UID, non-root enforced)!")
+        log("Direct public-IP (nftables lease_ssh) + wg0 ssh/scp verified for bob (UID match, non-root enforced)!")
 
-        # 10. Release bob's lease -> worker-1 closes SSH again and wipes bob's account + files!
+        # 10. Release bob's lease -> worker-1 flushes lease_ssh, stops sshd, and wipes bob!
         run_cmd([str(groupcloud_bin), "--config", str(bob_cfg), "lease", "release", lease_name])
         deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
@@ -919,15 +876,15 @@ def main() -> int:
                 cp_ssh_port,
                 "gc-admin",
                 alice_key,
-                f"python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(2); sys.exit(0 if s.connect_ex((\"{worker_ip}\",22))!=0 else 1)'",
+                f"python3 -c 'import socket,sys; s1=socket.socket(); s1.settimeout(2); r1=s1.connect_ex((\"{worker_public_ip}\",22)); s2=socket.socket(); s2.settimeout(2); r2=s2.connect_ex((\"{worker_wg_ip}\",22)); sys.exit(0 if (r1!=0 and r2!=0) else 1)'",
                 check=False,
             )
             if res.returncode == 0:
                 break
             time.sleep(2.0)
         else:
-            raise TimeoutError("worker-1 did not close SSH after last lease ended")
-        log("Last lease ended: worker-1 returned to default SSH-closed state!")
+            raise TimeoutError("worker-1 did not close public + wg0 SSH after last lease ended")
+        log("Last lease ended: worker-1 flushed lease_ssh and returned to default SSH-closed state!")
 
         # 11. Admin privileged lease on worker-1 -> verify sudo works AND bob + /home/bob are completely wiped!
         admin_lease = json.loads(
@@ -954,7 +911,7 @@ def main() -> int:
                 cp_ssh_port,
                 "gc-admin",
                 alice_key,
-                f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i /tmp/e2e_alice_key alice@{worker_ip} 'sudo id -u'",
+                f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i /tmp/e2e_alice_key alice@{worker_public_ip} 'sudo id -u'",
                 check=False,
             )
             if res.returncode == 0 and res.stdout.strip() == "0":
@@ -969,14 +926,12 @@ def main() -> int:
             cp_ssh_port,
             "gc-admin",
             alice_key,
-            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_alice_key alice@{worker_ip} '(! id bob 2>/dev/null) && [ ! -e /home/bob ]'",
+            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_alice_key alice@{worker_public_ip} '(! id bob 2>/dev/null) && [ ! -e /home/bob ]'",
         )
         assert wipe_check.returncode == 0
         log("Privileged admin lease verified (sudo=root) and confirmed bob + /home/bob completely wiped!")
 
         # 12. Offline lease expiry + standing gc-admin recovery SSH while groupcloudd is stopped!
-        # Rewrite alice's lease expiry in worker-1's local leases.json to the past, stop groupcloudd on cp-1,
-        # and verify worker-1's offline watchdog wipes alice and closes port 22 WITHOUT the control plane!
         ssh_exec(
             "127.0.0.1",
             cp_ssh_port,
@@ -1008,7 +963,7 @@ def main() -> int:
             cp_ssh_port,
             "gc-admin",
             alice_key,
-            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_alice_key alice@{worker_ip} bash -s",
+            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/e2e_alice_key alice@{worker_public_ip} bash -s",
             input_text=expire_cmd + "\n",
         )
         deadline = time.monotonic() + 45.0
@@ -1018,7 +973,7 @@ def main() -> int:
                 cp_ssh_port,
                 "gc-admin",
                 alice_key,
-                f"python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(2); sys.exit(0 if s.connect_ex((\"{worker_ip}\",22))!=0 else 1)'",
+                f"python3 -c 'import socket,sys; s1=socket.socket(); s1.settimeout(2); r1=s1.connect_ex((\"{worker_public_ip}\",22)); s2=socket.socket(); s2.settimeout(2); r2=s2.connect_ex((\"{worker_wg_ip}\",22)); sys.exit(0 if (r1!=0 and r2!=0) else 1)'",
                 check=False,
             )
             if res.returncode == 0:
@@ -1026,7 +981,7 @@ def main() -> int:
             time.sleep(2.0)
         else:
             raise TimeoutError("worker-1 offline watchdog did not expire lease & close SSH while CP was down")
-        log("Offline lease expiry verified: worker-1 wiped expired lease and closed SSH while CP was stopped!")
+        log("Offline lease expiry verified: worker-1 wiped expired lease, flushed lease_ssh, and closed SSH while CP was stopped!")
 
         # Clean up temporary keys on cp-1.
         ssh_exec(
@@ -1037,7 +992,7 @@ def main() -> int:
             "rm -f /tmp/e2e_bob_key /tmp/e2e_alice_key /tmp/e2e_test.txt",
             check=False,
         )
-        log(f"ALL TIER 3 KVM + HEADSCALE E2E CHECKS PASSED! (admin_lease={admin_lease['lease_name']})")
+        log(f"ALL TIER 3 KVM + NATIVE WIREGUARD E2E CHECKS PASSED! (admin_lease={admin_lease['lease_name']})")
         return 0
     except Exception:
         # Best-effort diagnostic dump before cleanup tears down the VMs.
@@ -1046,21 +1001,21 @@ def main() -> int:
                 if p.exists():
                     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
                     print(f"\n--- {label} ---\n" + "\n".join(lines), file=sys.stderr)
-            for user, key in (("gc-admin", alice_key), ("root", boot_key)):
-                diag = ssh_exec(
-                    "127.0.0.1",
-                    cp_ssh_port,
-                    user,
-                    key,
-                    "sudo journalctl -u ssh -u groupcloudd -u groupcloud-agent -n 40 --no-pager 2>&1 || true",
-                    check=False,
-                )
-                if diag.returncode == 0 and diag.stdout.strip():
-                    print(f"\n--- cp-1 journalctl ({user}) ---\n{diag.stdout}", file=sys.stderr)
-                    break
-            hs_nodes = run_cmd(["docker", "exec", _hs_name, "headscale", "nodes", "list"], check=False)
-            if hs_nodes.stdout:
-                print(f"\n--- headscale nodes ---\n{hs_nodes.stdout}", file=sys.stderr)
+            if cp_ssh_port:
+                for user, key in (("gc-admin", alice_key), ("ubuntu", alice_key), ("root", boot_key)):
+                    if not key.exists():
+                        continue
+                    diag = ssh_exec(
+                        "127.0.0.1",
+                        cp_ssh_port,
+                        user,
+                        key,
+                        "sudo journalctl -u ssh -u groupcloudd -u groupcloud-agent -n 40 --no-pager 2>&1 || true; sudo wg show 2>&1 || true",
+                        check=False,
+                    )
+                    if diag.returncode == 0 and diag.stdout.strip():
+                        print(f"\n--- cp-1 journalctl + wg ({user}) ---\n{diag.stdout}", file=sys.stderr)
+                        break
         except Exception:  # noqa: BLE001
             pass
         raise

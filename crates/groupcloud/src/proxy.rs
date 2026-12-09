@@ -146,13 +146,13 @@ pub async fn run_ssh_k8s_proxy(cfg: &CliConfig, listen_addr: &str) -> Result<()>
         .with_context(|| format!("binding local Kubernetes proxy on {listen_addr}"))?;
     let bound = listener.local_addr()?;
 
-    let mut child = spawn_k8s_proxy_ssh(cfg)?;
-    let stdout = child.stdout.take().context("missing ssh stdout")?;
-    let stdin = child.stdin.take().context("missing ssh stdin")?;
+    let mut session = spawn_k8s_proxy_ssh(cfg).await?;
+    let stdout = session.child.stdout.take().context("missing ssh stdout")?;
+    let stdin = session.child.stdin.take().context("missing ssh stdin")?;
 
     eprintln!(
-        "groupcloud Kubernetes proxy listening on http://{bound} -> {}@{}",
-        cfg.gateway_user, cfg.gateway_host
+        "groupcloud Kubernetes proxy listening on http://{bound} -> {}@{}:{}",
+        cfg.gateway_user, session.endpoint.host, session.endpoint.port
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -163,7 +163,7 @@ pub async fn run_ssh_k8s_proxy(cfg: &CliConfig, listen_addr: &str) -> Result<()>
 
     let res = run_local_proxy_over_io(listener, DuplexIo::new(stdout, stdin), shutdown_rx).await;
     sig.abort();
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = session.child.kill().await;
+    let _ = session.child.wait().await;
     res
 }

@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use groupcloud_types::{
-    JoinToken, Lease, ManagedNode, Member, LABEL_OWNER, LABEL_ROLE, LABEL_SITE,
+    JoinToken, Lease, ManagedNode, Member, MemberInvite, WgPeer, LABEL_OWNER, LABEL_ROLE,
+    LABEL_SITE,
 };
 use k8s_openapi::api::core::v1::{
     Namespace, Node, Pod, ResourceQuota, ResourceQuotaSpec as K8sQuotaSpec,
@@ -62,6 +63,21 @@ pub trait StateStore: Send + Sync {
     async fn replace_lease(&self, lease: &Lease) -> Result<Lease, StoreError>;
     async fn update_lease_status(&self, lease: &Lease) -> Result<Lease, StoreError>;
 
+    // MemberInvites
+    async fn list_invites(&self) -> Result<Vec<MemberInvite>, StoreError>;
+    async fn get_invite(&self, invite_id: &str) -> Result<Option<MemberInvite>, StoreError>;
+    async fn create_invite(&self, invite: &MemberInvite) -> Result<MemberInvite, StoreError>;
+    async fn replace_invite(&self, invite: &MemberInvite) -> Result<MemberInvite, StoreError>;
+    async fn update_invite_status(&self, invite: &MemberInvite)
+        -> Result<MemberInvite, StoreError>;
+
+    // WgPeers (optional member OS-level WireGuard peers)
+    async fn list_wg_peers(&self) -> Result<Vec<WgPeer>, StoreError>;
+    async fn get_wg_peer(&self, name: &str) -> Result<Option<WgPeer>, StoreError>;
+    async fn create_wg_peer(&self, peer: &WgPeer) -> Result<WgPeer, StoreError>;
+    async fn replace_wg_peer(&self, peer: &WgPeer) -> Result<WgPeer, StoreError>;
+    async fn update_wg_peer_status(&self, peer: &WgPeer) -> Result<WgPeer, StoreError>;
+
     // Kubernetes cluster enforcement primitives
     async fn sync_member_k8s_isolation(&self, member: &Member) -> Result<(), StoreError>;
     async fn revoke_member_k8s_access(&self, member: &Member) -> Result<(), StoreError>;
@@ -103,6 +119,8 @@ impl StateStore for KubeStateStore {
             JoinToken::crd(),
             ManagedNode::crd(),
             Lease::crd(),
+            MemberInvite::crd(),
+            WgPeer::crd(),
         ] {
             let name = crd.metadata.name.clone().unwrap_or_default();
             crds.patch(&name, &ss, &Patch::Apply(&crd)).await?;
@@ -115,6 +133,8 @@ impl StateStore for KubeStateStore {
             "jointokens.groupcloud.io",
             "managednodes.groupcloud.io",
             "leases.groupcloud.io",
+            "memberinvites.groupcloud.io",
+            "wgpeers.groupcloud.io",
         ] {
             for _ in 0..40 {
                 if let Ok(obj) = crds.get(name).await {
@@ -152,7 +172,15 @@ impl StateStore for KubeStateStore {
                 .list(&lp)
                 .await
                 .is_ok();
-            if m_ok && t_ok && n_ok && l_ok {
+            let i_ok = Api::<MemberInvite>::all(self.client.clone())
+                .list(&lp)
+                .await
+                .is_ok();
+            let w_ok = Api::<WgPeer>::all(self.client.clone())
+                .list(&lp)
+                .await
+                .is_ok();
+            if m_ok && t_ok && n_ok && l_ok && i_ok && w_ok {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -219,10 +247,16 @@ impl StateStore for KubeStateStore {
     async fn update_join_token_status(&self, token: &JoinToken) -> Result<JoinToken, StoreError> {
         let api: Api<JoinToken> = Api::all(self.client.clone());
         let name = token.metadata.name.clone().unwrap_or_default();
-        let patch = json!({ "status": token.status });
-        Ok(api
-            .patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch))
-            .await?)
+        let data = serde_json::to_vec(token).map_err(|e| StoreError::Conflict(e.to_string()))?;
+        api.replace_status(&name, &PostParams::default(), data)
+            .await
+            .map_err(|e| {
+                if is_already_exists(&e) {
+                    StoreError::Conflict(format!("join token '{name}' was concurrently modified"))
+                } else {
+                    e.into()
+                }
+            })
     }
 
     async fn list_nodes(&self) -> Result<Vec<ManagedNode>, StoreError> {
@@ -498,6 +532,107 @@ impl StateStore for KubeStateStore {
         Ok(())
     }
 
+    async fn list_invites(&self) -> Result<Vec<MemberInvite>, StoreError> {
+        let api: Api<MemberInvite> = Api::all(self.client.clone());
+        Ok(api.list(&ListParams::default()).await?.items)
+    }
+
+    async fn get_invite(&self, invite_id: &str) -> Result<Option<MemberInvite>, StoreError> {
+        let api: Api<MemberInvite> = Api::all(self.client.clone());
+        match api.get(invite_id).await {
+            Ok(i) => Ok(Some(i)),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn create_invite(&self, invite: &MemberInvite) -> Result<MemberInvite, StoreError> {
+        let api: Api<MemberInvite> = Api::all(self.client.clone());
+        let name = invite.metadata.name.clone().unwrap_or_default();
+        api.create(&PostParams::default(), invite)
+            .await
+            .map_err(|e| {
+                if is_already_exists(&e) {
+                    StoreError::AlreadyExists {
+                        kind: "MemberInvite",
+                        name,
+                    }
+                } else {
+                    e.into()
+                }
+            })
+    }
+
+    async fn replace_invite(&self, invite: &MemberInvite) -> Result<MemberInvite, StoreError> {
+        let api: Api<MemberInvite> = Api::all(self.client.clone());
+        let name = invite.metadata.name.clone().unwrap_or_default();
+        Ok(api.replace(&name, &PostParams::default(), invite).await?)
+    }
+
+    async fn update_invite_status(
+        &self,
+        invite: &MemberInvite,
+    ) -> Result<MemberInvite, StoreError> {
+        let api: Api<MemberInvite> = Api::all(self.client.clone());
+        let name = invite.metadata.name.clone().unwrap_or_default();
+        let data = serde_json::to_vec(invite).map_err(|e| StoreError::Conflict(e.to_string()))?;
+        api.replace_status(&name, &PostParams::default(), data)
+            .await
+            .map_err(|e| {
+                if is_already_exists(&e) {
+                    StoreError::Conflict(format!(
+                        "member invite '{name}' was concurrently modified"
+                    ))
+                } else {
+                    e.into()
+                }
+            })
+    }
+
+    async fn list_wg_peers(&self) -> Result<Vec<WgPeer>, StoreError> {
+        let api: Api<WgPeer> = Api::all(self.client.clone());
+        Ok(api.list(&ListParams::default()).await?.items)
+    }
+
+    async fn get_wg_peer(&self, name: &str) -> Result<Option<WgPeer>, StoreError> {
+        let api: Api<WgPeer> = Api::all(self.client.clone());
+        match api.get(name).await {
+            Ok(p) => Ok(Some(p)),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn create_wg_peer(&self, peer: &WgPeer) -> Result<WgPeer, StoreError> {
+        let api: Api<WgPeer> = Api::all(self.client.clone());
+        let name = peer.metadata.name.clone().unwrap_or_default();
+        api.create(&PostParams::default(), peer).await.map_err(|e| {
+            if is_already_exists(&e) {
+                StoreError::AlreadyExists {
+                    kind: "WgPeer",
+                    name,
+                }
+            } else {
+                e.into()
+            }
+        })
+    }
+
+    async fn replace_wg_peer(&self, peer: &WgPeer) -> Result<WgPeer, StoreError> {
+        let api: Api<WgPeer> = Api::all(self.client.clone());
+        let name = peer.metadata.name.clone().unwrap_or_default();
+        Ok(api.replace(&name, &PostParams::default(), peer).await?)
+    }
+
+    async fn update_wg_peer_status(&self, peer: &WgPeer) -> Result<WgPeer, StoreError> {
+        let api: Api<WgPeer> = Api::all(self.client.clone());
+        let name = peer.metadata.name.clone().unwrap_or_default();
+        let patch = json!({ "status": peer.status });
+        Ok(api
+            .patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await?)
+    }
+
     async fn revoke_member_k8s_access(&self, member: &Member) -> Result<(), StoreError> {
         let ns_name = member.namespace_name();
         let rb_api: Api<RoleBinding> = Api::namespaced(self.client.clone(), &ns_name);
@@ -603,6 +738,8 @@ pub struct MemoryState {
     pub join_tokens: BTreeMap<String, JoinToken>,
     pub nodes: BTreeMap<String, ManagedNode>,
     pub leases: BTreeMap<String, Lease>,
+    pub invites: BTreeMap<String, MemberInvite>,
+    pub wg_peers: BTreeMap<String, WgPeer>,
     pub synced_member_namespaces: BTreeMap<String, bool>,
     pub revoked_members: Vec<String>,
     pub labeled_nodes: BTreeMap<String, (String, String)>,
@@ -775,6 +912,99 @@ impl StateStore for MemoryStateStore {
             name,
         })?;
         existing.status.clone_from(&lease.status);
+        Ok(existing.clone())
+    }
+
+    async fn list_invites(&self) -> Result<Vec<MemberInvite>, StoreError> {
+        Ok(self.inner.read().await.invites.values().cloned().collect())
+    }
+
+    async fn get_invite(&self, invite_id: &str) -> Result<Option<MemberInvite>, StoreError> {
+        Ok(self.inner.read().await.invites.get(invite_id).cloned())
+    }
+
+    async fn create_invite(&self, invite: &MemberInvite) -> Result<MemberInvite, StoreError> {
+        let name = invite.metadata.name.clone().unwrap_or_default();
+        let mut st = self.inner.write().await;
+        if st.invites.contains_key(&name) {
+            return Err(StoreError::AlreadyExists {
+                kind: "MemberInvite",
+                name,
+            });
+        }
+        st.invites.insert(name, invite.clone());
+        Ok(invite.clone())
+    }
+
+    async fn replace_invite(&self, invite: &MemberInvite) -> Result<MemberInvite, StoreError> {
+        let name = invite.metadata.name.clone().unwrap_or_default();
+        let mut st = self.inner.write().await;
+        if !st.invites.contains_key(&name) {
+            return Err(StoreError::NotFound {
+                kind: "MemberInvite",
+                name,
+            });
+        }
+        st.invites.insert(name, invite.clone());
+        Ok(invite.clone())
+    }
+
+    async fn update_invite_status(
+        &self,
+        invite: &MemberInvite,
+    ) -> Result<MemberInvite, StoreError> {
+        let name = invite.metadata.name.clone().unwrap_or_default();
+        let mut st = self.inner.write().await;
+        let existing = st.invites.get_mut(&name).ok_or(StoreError::NotFound {
+            kind: "MemberInvite",
+            name,
+        })?;
+        existing.status.clone_from(&invite.status);
+        Ok(existing.clone())
+    }
+
+    async fn list_wg_peers(&self) -> Result<Vec<WgPeer>, StoreError> {
+        Ok(self.inner.read().await.wg_peers.values().cloned().collect())
+    }
+
+    async fn get_wg_peer(&self, name: &str) -> Result<Option<WgPeer>, StoreError> {
+        Ok(self.inner.read().await.wg_peers.get(name).cloned())
+    }
+
+    async fn create_wg_peer(&self, peer: &WgPeer) -> Result<WgPeer, StoreError> {
+        let name = peer.metadata.name.clone().unwrap_or_default();
+        let mut st = self.inner.write().await;
+        if st.wg_peers.contains_key(&name) {
+            return Err(StoreError::AlreadyExists {
+                kind: "WgPeer",
+                name,
+            });
+        }
+        st.wg_peers.insert(name, peer.clone());
+        Ok(peer.clone())
+    }
+
+    async fn replace_wg_peer(&self, peer: &WgPeer) -> Result<WgPeer, StoreError> {
+        let name = peer.metadata.name.clone().unwrap_or_default();
+        let mut st = self.inner.write().await;
+        if !st.wg_peers.contains_key(&name) {
+            return Err(StoreError::NotFound {
+                kind: "WgPeer",
+                name,
+            });
+        }
+        st.wg_peers.insert(name, peer.clone());
+        Ok(peer.clone())
+    }
+
+    async fn update_wg_peer_status(&self, peer: &WgPeer) -> Result<WgPeer, StoreError> {
+        let name = peer.metadata.name.clone().unwrap_or_default();
+        let mut st = self.inner.write().await;
+        let existing = st.wg_peers.get_mut(&name).ok_or(StoreError::NotFound {
+            kind: "WgPeer",
+            name,
+        })?;
+        existing.status.clone_from(&peer.status);
         Ok(existing.clone())
     }
 

@@ -1,5 +1,5 @@
 # Managed by Ansible (groupcloud control_plane role). Global directives only.
-ListenAddress {{ control_plane_tailnet_ip }}
+ListenAddress 0.0.0.0
 {% for addr in control_plane_extra_ssh_listen_addresses %}
 ListenAddress {{ addr }}
 {% endfor %}
@@ -9,4 +9,6 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 ChallengeResponseAuthentication no
+MaxAuthTries 3
+LoginGraceTime 20
 X11Forwarding no

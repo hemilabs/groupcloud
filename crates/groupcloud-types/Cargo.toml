@@ -10,6 +10,8 @@ workspace = true
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
@@ -20,3 +22,4 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+x25519-dalek.workspace = true

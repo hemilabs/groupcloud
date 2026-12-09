@@ -5,18 +5,17 @@ use axum::routing::any;
 use axum::Router;
 use base64::Engine;
 use bytes::Bytes;
-use groupcloud_tailnet::MockTailnetProvider;
 use groupcloud_types::{
     sha256_bytes_hex, AgentSyncRequest, EnrollRequest, EnrollResponse, GatewayRequest,
-    GatewayResponse,
+    GatewayResponse, MemberEnrollRequest, NodeRole,
 };
 use groupcloudd::gateway::{
-    fetch_authorized_keys, forward_rpc_line, run_yamux_k8s_bridge, serve_unix_gateway, DuplexIo,
-    GatewayState,
+    fetch_authorized_keys, forward_member_enroll_line, forward_rpc_line, run_yamux_k8s_bridge,
+    serve_unix_gateway, DuplexIo, GatewayState,
 };
 use groupcloudd::k8s_proxy::K8sImpersonationProxy;
 use groupcloudd::node_api;
-use groupcloudd::service::{GroupcloudService, ServiceConfig};
+use groupcloudd::service::{ControlPlaneBootstrap, GroupcloudService, ServiceConfig};
 use groupcloudd::store::MemoryStateStore;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -54,17 +53,15 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
     std::fs::write(tmp.path().join("groupcloud-agent-x86_64"), fake_bin).expect("write bin");
 
     let store = Arc::new(MemoryStateStore::new());
-    let tailnet = Arc::new(MockTailnetProvider::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let base_url = format!("http://{addr}");
 
     let svc = Arc::new(GroupcloudService::new(
         store,
-        tailnet,
         ServiceConfig {
             enroll_base_url: base_url.clone(),
-            k3s_server_url: "https://100.64.0.1:6443".to_string(),
+            k3s_server_url: "https://10.200.0.1:6443".to_string(),
             k3s_join_token: "k3s-tok".to_string(),
             agent_binaries_dir: tmp.path().to_path_buf(),
             ..ServiceConfig::default()
@@ -92,6 +89,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
         .handle_gateway_rpc(
             "alice",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "datacenter-a".to_string(),
                 region: Some("us".to_string()),
                 node_name_hint: Some("worker-a1".to_string()),
@@ -112,7 +110,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
             hostname: "worker-a1".to_string(),
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.15".to_string(),
-            tailnet_device_id: None,
+            ..EnrollRequest::default()
         })
         .send()
         .await
@@ -129,7 +127,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
             hostname: "worker-a1".to_string(),
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.15".to_string(),
-            tailnet_device_id: None,
+            ..EnrollRequest::default()
         })
         .send()
         .await
@@ -160,10 +158,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
         .json(&AgentSyncRequest {
             node_name: "worker-a1".to_string(),
             agent_version: "0.1.0".to_string(),
-            k3s_version: None,
-            active_leases: vec![],
-            cleaned_leases: vec![],
-            reboot_required: false,
+            ..AgentSyncRequest::default()
         })
         .send()
         .await
@@ -176,10 +171,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
         .json(&AgentSyncRequest {
             node_name: "worker-a1".to_string(),
             agent_version: "0.1.0".to_string(),
-            k3s_version: None,
-            active_leases: vec![],
-            cleaned_leases: vec![],
-            reboot_required: false,
+            ..AgentSyncRequest::default()
         })
         .send()
         .await
@@ -228,15 +220,24 @@ async fn unix_gateway_yamux_k8s_impersonation_strips_spoofed_headers_and_revokes
     let tmp = tempfile::tempdir().expect("tempdir");
     let sock_path = tmp.path().join("gateway.sock");
     let store = Arc::new(MemoryStateStore::new());
-    let tailnet = Arc::new(MockTailnetProvider::default());
-    let svc = Arc::new(GroupcloudService::new(
-        store,
-        tailnet,
-        ServiceConfig::default(),
-    ));
+    let svc = Arc::new(GroupcloudService::new(store, ServiceConfig::default()));
     svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
         .await
         .expect("alice");
+    svc.ensure_control_plane_node(ControlPlaneBootstrap {
+        node_name: "cp-1".to_string(),
+        owner: "alice".to_string(),
+        site: "dc-1".to_string(),
+        region: Some("us".to_string()),
+        wg_ip: "10.200.0.1".to_string(),
+        wg_public_key: groupcloud_types::generate_wg_keypair().public_key,
+        public_ip: Some("203.0.113.10".to_string()),
+        wg_endpoint: Some("203.0.113.10:51820".to_string()),
+        ssh_host_pubkey: Some(make_ed25519_key(99)),
+        agent_token: "cp-tok".to_string(),
+    })
+    .await
+    .expect("cp-1");
     let _ = svc
         .handle_gateway_rpc(
             "alice",
@@ -279,7 +280,50 @@ async fn unix_gateway_yamux_k8s_impersonation_strips_spoofed_headers_and_revokes
 
     // Verify authorized-keys and single-shot RPC over Unix socket.
     let keys = fetch_authorized_keys(&sock_path).await.expect("auth-keys");
-    assert!(keys.contains("--member bob\",restrict"));
+    assert!(keys.contains("--member bob"));
+
+    // Verify single-use SSH invite appears in authorized-keys and redeems via /internal/enroll-member.
+    let GatewayResponse::Invite(minted) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberInvite {
+                username: "carol".to_string(),
+                admin: false,
+                ttl_hours: Some(24),
+            },
+        )
+        .await
+    else {
+        panic!("expected minted invite");
+    };
+    let keys_with_inv = fetch_authorized_keys(&sock_path)
+        .await
+        .expect("auth-keys with invite");
+    assert!(keys_with_inv.contains(&format!("--invite {}", minted.invite_id)));
+
+    let enroll_payload = serde_json::to_string(&MemberEnrollRequest {
+        device_name: "carol-laptop".to_string(),
+        ssh_public_key: make_ed25519_key(3),
+    })
+    .expect("json");
+    let enrolled_carol = forward_member_enroll_line(&sock_path, &minted.invite_id, &enroll_payload)
+        .await
+        .expect("enroll carol");
+    assert_eq!(enrolled_carol.member, "carol");
+    assert_eq!(enrolled_carol.device_name, "carol-laptop");
+    assert_eq!(enrolled_carol.gateways.len(), 1);
+
+    // Invite is immediately removed from authorized-keys after single use, and replay fails.
+    let keys_after_use = fetch_authorized_keys(&sock_path)
+        .await
+        .expect("auth-keys after use");
+    assert!(!keys_after_use.contains(&format!("--invite {}", minted.invite_id)));
+    assert!(keys_after_use.contains("--member carol --device carol-laptop"));
+    assert!(
+        forward_member_enroll_line(&sock_path, &minted.invite_id, &enroll_payload)
+            .await
+            .is_err()
+    );
 
     let rpc_resp = forward_rpc_line(
         &sock_path,

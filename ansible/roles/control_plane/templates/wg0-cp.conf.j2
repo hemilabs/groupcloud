@@ -1,0 +1,17 @@
+# Managed by Ansible (groupcloud control_plane role). Mode 0600 root:root.
+[Interface]
+PrivateKey = {{ control_plane_wg_private_key }}
+Address = {{ control_plane_effective_wg_ip }}/16
+ListenPort = {{ control_plane_wg_port }}
+MTU = 1380
+PostUp = ip route replace {{ control_plane_member_wg_subnet }} dev %i
+{% for peer_host in groups['control_plane'] %}
+{% if peer_host != inventory_hostname and hostvars[peer_host]['control_plane_wg_public_key'] is defined %}
+
+[Peer]
+PublicKey = {{ hostvars[peer_host]['control_plane_wg_public_key'] }}
+AllowedIPs = {{ hostvars[peer_host]['control_plane_effective_wg_ip'] }}/32
+Endpoint = {{ hostvars[peer_host]['control_plane_public_ip'] | default(hostvars[peer_host]['ansible_host'] | default(peer_host)) }}:{{ control_plane_wg_port }}
+PersistentKeepalive = 25
+{% endif %}
+{% endfor %}

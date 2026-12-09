@@ -13,7 +13,9 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures::{AsyncRead, AsyncWrite};
-use groupcloud_types::{GatewayRequest, GatewayResponse};
+use groupcloud_types::{
+    GatewayRequest, GatewayResponse, MemberEnrollRequest, MemberEnrollResponse,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -30,6 +32,8 @@ use crate::k8s_proxy::K8sImpersonationProxy;
 use crate::service::GroupcloudService;
 
 const HEADER_MEMBER: &str = "x-groupcloud-member";
+const HEADER_DEVICE: &str = "x-groupcloud-device";
+const HEADER_INVITE: &str = "x-groupcloud-invite";
 
 /// RAII guard that deletes the Unix socket file when `groupcloudd` shuts down cleanly.
 pub struct UnixSocketGuard {
@@ -79,13 +83,44 @@ async fn handle_rpc(
     else {
         return (StatusCode::UNAUTHORIZED, "missing X-Groupcloud-Member").into_response();
     };
-    let resp = state.service.handle_gateway_rpc(&member, req).await;
+    let device = headers
+        .get(HEADER_DEVICE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let resp = state
+        .service
+        .handle_gateway_rpc_with_device(&member, device.as_deref(), req)
+        .await;
     (StatusCode::OK, Json(resp)).into_response()
+}
+
+async fn handle_enroll_member(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(req): Json<MemberEnrollRequest>,
+) -> Response {
+    let Some(invite_id) = headers
+        .get(HEADER_INVITE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+    else {
+        return (StatusCode::UNAUTHORIZED, "missing X-Groupcloud-Invite").into_response();
+    };
+    match state.service.handle_member_enroll(&invite_id, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
 struct SessionWaitQuery {
     member: String,
+    #[serde(default)]
+    device: Option<String>,
 }
 
 async fn handle_session_wait(
@@ -94,7 +129,12 @@ async fn handle_session_wait(
 ) -> Response {
     // If already revoked/unknown, return immediately so the bridge terminates.
     match state.service.get_active_member(&q.member).await {
-        Ok(Some(_)) => {}
+        Ok(Some(member)) => {
+            state
+                .service
+                .touch_member_device_last_seen(&member, q.device.as_deref())
+                .await;
+        }
         _ => return (StatusCode::GONE, "revoked").into_response(),
     }
     let mut rx = state.service.sessions().subscribe(&q.member).await;
@@ -142,6 +182,7 @@ pub fn router(state: GatewayState) -> Router {
     Router::new()
         .route("/internal/authorized-keys", get(handle_authorized_keys))
         .route("/internal/rpc", post(handle_rpc))
+        .route("/internal/enroll-member", post(handle_enroll_member))
         .route("/internal/session-wait", get(handle_session_wait))
         .route("/internal/k8s", any(handle_k8s_proxy))
         .route("/internal/k8s/{*rest}", any(handle_k8s_proxy))
@@ -231,13 +272,26 @@ pub async fn forward_rpc_line(
     member: &str,
     line: &str,
 ) -> Result<GatewayResponse> {
-    let req = hyper::Request::builder()
+    forward_rpc_line_with_device(socket_path, member, None, line).await
+}
+
+/// Helper called by `groupcloudd ssh-bridge` with optional device name for `last_seen` tracking.
+pub async fn forward_rpc_line_with_device(
+    socket_path: &Path,
+    member: &str,
+    device: Option<&str>,
+    line: &str,
+) -> Result<GatewayResponse> {
+    let mut builder = hyper::Request::builder()
         .method("POST")
         .uri("http://localhost/internal/rpc")
         .header("host", "localhost")
         .header("content-type", "application/json")
-        .header(HEADER_MEMBER, member)
-        .body(Full::new(Bytes::copy_from_slice(line.as_bytes())))?;
+        .header(HEADER_MEMBER, member);
+    if let Some(dev) = device {
+        builder = builder.header(HEADER_DEVICE, dev);
+    }
+    let req = builder.body(Full::new(Bytes::copy_from_slice(line.as_bytes())))?;
     let (status, body) = send_unix_http(socket_path, req).await?;
     if !status.is_success() {
         anyhow::bail!(
@@ -246,6 +300,30 @@ pub async fn forward_rpc_line(
         );
     }
     let parsed: GatewayResponse = serde_json::from_slice(&body)?;
+    Ok(parsed)
+}
+
+/// Helper called by `groupcloudd ssh-bridge --invite <id>` for single-use `gcl join` redemption.
+pub async fn forward_member_enroll_line(
+    socket_path: &Path,
+    invite_id: &str,
+    line: &str,
+) -> Result<MemberEnrollResponse> {
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri("http://localhost/internal/enroll-member")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header(HEADER_INVITE, invite_id)
+        .body(Full::new(Bytes::copy_from_slice(line.as_bytes())))?;
+    let (status, body) = send_unix_http(socket_path, req).await?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "member invite enrollment failed ({status}): {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let parsed: MemberEnrollResponse = serde_json::from_slice(&body)?;
     Ok(parsed)
 }
 
@@ -267,8 +345,13 @@ async fn send_unix_http(
     Ok((status, collected))
 }
 
-/// Runs the OpenSSH `ForceCommand` bridge (`groupcloudd ssh-bridge`) over stdin/stdout.
-pub async fn run_ssh_bridge(socket_path: &Path, member: &str, orig_cmd: &str) -> Result<()> {
+/// Runs the OpenSSH `ForceCommand` bridge (`groupcloudd ssh-bridge`) for an authenticated member.
+pub async fn run_ssh_bridge(
+    socket_path: &Path,
+    member: &str,
+    device: Option<&str>,
+    orig_cmd: &str,
+) -> Result<()> {
     let trimmed = orig_cmd.trim();
     match trimmed {
         "" | "rpc" => {
@@ -278,7 +361,8 @@ pub async fn run_ssh_bridge(socket_path: &Path, member: &str, orig_cmd: &str) ->
             if n == 0 {
                 return Ok(());
             }
-            let resp = forward_rpc_line(socket_path, member, line.trim()).await?;
+            let resp =
+                forward_rpc_line_with_device(socket_path, member, device, line.trim()).await?;
             let out = format!("{}\n", serde_json::to_string(&resp)?);
             let mut stdout = tokio::io::stdout();
             tokio::io::AsyncWriteExt::write_all(&mut stdout, out.as_bytes()).await?;
@@ -287,7 +371,13 @@ pub async fn run_ssh_bridge(socket_path: &Path, member: &str, orig_cmd: &str) ->
         }
         "k8s-proxy" => {
             let duplex = DuplexIo::new(tokio::io::stdin(), tokio::io::stdout());
-            run_yamux_k8s_bridge(socket_path.to_path_buf(), member.to_string(), duplex).await
+            run_yamux_k8s_bridge_with_device(
+                socket_path.to_path_buf(),
+                member.to_string(),
+                device.map(str::to_string),
+                duplex,
+            )
+            .await
         }
         other => {
             anyhow::bail!("unsupported groupcloud SSH command: '{other}'");
@@ -295,7 +385,32 @@ pub async fn run_ssh_bridge(socket_path: &Path, member: &str, orig_cmd: &str) ->
     }
 }
 
+/// Runs the OpenSSH `ForceCommand` bridge for a single-use ephemeral invite key (`gcl join`).
+pub async fn run_invite_enroll_bridge(
+    socket_path: &Path,
+    invite_id: &str,
+    orig_cmd: &str,
+) -> Result<()> {
+    let trimmed = orig_cmd.trim();
+    if trimmed != "enroll" {
+        anyhow::bail!("invite key may only execute 'enroll' (got '{trimmed}')");
+    }
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        anyhow::bail!("empty enrollment payload");
+    }
+    let resp = forward_member_enroll_line(socket_path, invite_id, line.trim()).await?;
+    let out = format!("{}\n", serde_json::to_string(&resp)?);
+    let mut stdout = tokio::io::stdout();
+    tokio::io::AsyncWriteExt::write_all(&mut stdout, out.as_bytes()).await?;
+    tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
+    Ok(())
+}
+
 /// Runs the server side of a yamux multiplexed HTTP/1.1 Kubernetes proxy over any full-duplex
+/// Runs the yamux server side of `gcl proxy` over any bidirectional
 /// async stream (stdin/stdout in production, `tokio::io::duplex` in unit tests).
 pub async fn run_yamux_k8s_bridge<R, W>(
     socket_path: PathBuf,
@@ -306,15 +421,35 @@ where
     R: TokioRead + Unpin + Send + 'static,
     W: TokioWrite + Unpin + Send + 'static,
 {
+    run_yamux_k8s_bridge_with_device(socket_path, member, None, io).await
+}
+
+/// Variant of [`run_yamux_k8s_bridge`] that also records `last_seen` for `device`.
+pub async fn run_yamux_k8s_bridge_with_device<R, W>(
+    socket_path: PathBuf,
+    member: String,
+    device: Option<String>,
+    io: DuplexIo<R, W>,
+) -> Result<()>
+where
+    R: TokioRead + Unpin + Send + 'static,
+    W: TokioWrite + Unpin + Send + 'static,
+{
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(256);
     let mut conn = yamux::Connection::new(io, cfg, yamux::Mode::Server);
 
-    // Watch for instant member revocation in the background.
+    // Watch for instant member revocation in the background and record device last_seen.
     let wait_sock = socket_path.clone();
     let wait_member = member.clone();
+    let wait_device = device;
     let revoke_fut = async move {
-        let uri = format!("http://localhost/internal/session-wait?member={wait_member}");
+        let uri = match wait_device {
+            Some(ref dev) if !dev.is_empty() => {
+                format!("http://localhost/internal/session-wait?member={wait_member}&device={dev}")
+            }
+            _ => format!("http://localhost/internal/session-wait?member={wait_member}"),
+        };
         if let Ok(req) = hyper::Request::builder()
             .method("GET")
             .uri(uri)
