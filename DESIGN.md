@@ -84,10 +84,10 @@ technology stack, system boundaries, key flows, and accepted trade-offs.
   devices, optional member WG peers, hybrid WG mesh peer configs, leases, and
   90-day stale device/WG-peer reaping.
 - **`groupcloud-agent`:** Per-node daemon reconciling kernel `wg0` peers
-  (including CP relay failover when a relay handshake stalls >45s), time-bounded
-  SSH leases, dynamic `nftables` `lease_ssh` rules and `sshd` lifecycle,
-  offline lease expiry watchdog, standing `gc-admin` keys on control planes,
-  and SHA-256-verified self/k3s upgrades.
+  (including sticky CP relay failover when a relay handshake stalls >210s),
+  time-bounded SSH leases, dynamic `nftables` `lease_ssh` rules and `sshd`
+  lifecycle, offline lease expiry watchdog, standing `gc-admin` keys on control
+  planes, and SHA-256-verified self/k3s upgrades.
 - **`groupcloud-wg`:** Pure-Rust IPAM (`10.200.0.0/16` cluster nodes,
   `10.201.0.0/16` optional member WG peers), hybrid mesh planner, and
   `wg-quick` config renderer.
@@ -131,7 +131,8 @@ control planes, `10.200.1.1..254.254` for workers) over UDP port `51820`:
 - **NAT↔NAT traffic** relays through an active control plane via kernel IP
   forwarding (`net.ipv4.ip_forward = 1`). `groupcloud-agent` monitors the
   active relay CP's WireGuard handshake age and shifts relay `AllowedIPs`
-  automatically to the next healthy CP if a handshake stalls (>45s).
+  automatically (with sticky selection) to the next healthy CP if a handshake
+  stalls (>210s, above WireGuard's 180s `REJECT_AFTER_TIME`).
 
 ### Node join and leave
 
@@ -251,9 +252,11 @@ admins attach custom domains.
   public internet. The Kubernetes API (`6443`), internal node API (`8443`),
   and etcd (`2379`/`2380`) are never exposed publicly and are reachable only
   over the cluster `wg0` mesh (with `10.201.0.0/16` member WG peers blocked
-  from internal CP daemon and etcd ports).
+  from `6443`, `8443`, `2379`/`2380`, `10250`, `8472/udp`, and any non-cluster
+  forwarded destinations).
 - Optional member WireGuard peers (`10.201.0.0/16`) may initiate connections
-  to cluster nodes (`10.200.0.0/16`); `nftables` drops traffic initiated by
+  only to cluster nodes (`10.200.0.0/16`); `nftables` drops non-cluster
+  forwarded traffic from `10.201.0.0/16` and drops traffic initiated by
   cluster nodes or pods toward `10.201.0.0/16` (unidirectional isolation).
 - By default a worker listens on no SSH port at all (`sshd` stopped and
   `nftables` `lease_ssh` chain empty). Public-IP workers accept rate-limited

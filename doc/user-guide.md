@@ -30,7 +30,8 @@ control plane's pinned SSH host public key, generates a dedicated local Ed25519
 device key (`~/.config/groupcloud/id_ed25519`), writes `config.json`,
 `kubeconfig`, `ssh_config`, and `known_hosts`, and adds an idempotent
 `Include ~/.config/groupcloud/ssh_config` line to `~/.ssh/config` (pass
-`--no-ssh-config` to opt out).
+`--no-ssh-config` to opt out, `--device <name>` to override the default
+hostname, or `--force` to replace an existing local `id_ed25519` key).
 
 ### Manual setup (existing SSH key)
 

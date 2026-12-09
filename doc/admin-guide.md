@@ -134,7 +134,8 @@ gcl member add carol --ssh-key-file ~/keys/carol.pub --admin
 # List members (UID, admin flag, namespace, key count, status)
 gcl member list
 
-# Revoke immediately (kills proxy sessions, SSH access, WG peers, leases, pods, nodes)
+# Revoke immediately (kills proxy sessions, SSH access, WG peers, leases, pods, nodes;
+# refuses to remove the last active admin member)
 gcl member remove bob
 ```
 
@@ -262,7 +263,9 @@ Use the playbooks under [`ansible/`](../ansible/) for 3-node HA control planes,
 rolling control-plane upgrades, automated rolling reboots, and etcd snapshot
 restores. Copy `ansible/inventory.example.yml` to `ansible/inventory.yml`;
 upstream `k3s` and `kured` versions float on stable channels by default in
-`ansible/versions.yml`.
+`ansible/versions.yml`. Re-running Ansible preserves live worker and member
+WireGuard peers (`wg0.conf` is only templated on initial bootstrap, and
+`groupcloud-agent` reconciles live kernel peers).
 
 ```bash
 cd ansible

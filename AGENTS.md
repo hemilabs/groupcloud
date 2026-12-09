@@ -79,9 +79,11 @@ Never regress any of these invariants:
   rate-limited key-only TCP `22` on leased public datacenter workers face the
   public internet; `k3s` API (`6443`), internal node API (`8443`), and etcd
   (`2379`/`2380`) stay on the cluster `wg0` mesh only.
-- Optional member WireGuard peers (`10.201.0.0/16`) may reach cluster nodes
-  (`10.200.0.0/16`), excluding internal CP daemon/etcd ports; `nftables` drops
-  connections initiated by cluster nodes or pods toward `10.201.0.0/16`.
+- Optional member WireGuard peers (`10.201.0.0/16`) may reach only cluster
+  nodes (`10.200.0.0/16`), excluding internal cluster ports (`6443`, `8443`,
+  `2379`/`2380`, `10250`, `8472/udp`); `nftables` drops non-cluster forwarded
+  traffic from `10.201.0.0/16` and drops connections initiated by cluster nodes
+  or pods toward `10.201.0.0/16`.
 - Workers listen on no SSH port by default (`sshd` stopped and `nftables`
   `lease_ssh` chain empty). Public datacenter workers open rate-limited
   key-only TCP/22 only while active leases exist and only for leased accounts;
