@@ -65,4 +65,5 @@ uuid = { version = "1.12", features = ["v4"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 yamux = "0.13"
 groupcloud-types = { path = "crates/groupcloud-types" }
+groupcloud-wg = { path = "crates/groupcloud-wg" }
 groupcloud-tailnet = { path = "crates/groupcloud-tailnet" }
