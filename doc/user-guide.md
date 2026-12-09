@@ -1,38 +1,54 @@
 # User guide
 
-Day-to-day workflows for groupcloud members: CLI setup, Kubernetes workloads,
-dev SSH leases, and contributing nodes.
+Day-to-day workflows for groupcloud members: 1-string invite onboarding,
+Kubernetes workloads, dev SSH leases, optional OS-level WireGuard, and
+contributing nodes.
 
 ## Prerequisites and CLI setup
 
-Install these tools on your local machine:
+No VPN or Tailscale install is required. Install only these tools on your
+laptop:
 
-- [Tailscale](https://tailscale.com/download) joined to the cluster tailnet.
 - OpenSSH (`ssh`).
 - `gcl`: download a release binary from
   [GitHub Releases](https://github.com/hemilabs/groupcloud/releases/latest) or
-  build from source with `cargo install --path crates/groupcloud`.
+  build from source with `cargo install --path crates/groupcloud`. Update
+  anytime with `gcl self-update`.
 - `kubectl` (and optionally `helm`) for Kubernetes workloads.
 
-Ask a cluster admin to invite you to the tailnet and register your SSH public
-key. Once invited, initialize `gcl` against a control-plane node's tailnet IP
-or hostname:
+### Join with a 1-string invite (recommended)
+
+Ask a cluster admin to run `gcl member invite <your-username>` and paste the
+`gc1_...` invite string they send you:
 
 ```bash
-gcl init --gateway <cp-tailnet-ip> --identity ~/.ssh/id_ed25519
+gcl join gc1_...
 ```
 
-`gcl init` verifies your SSH key against `groupcloud@<cp>`, writes
-`~/.config/groupcloud/config.json`, and writes
-`~/.config/groupcloud/kubeconfig` with your personal namespace
-(`gc-<username>`) set as default. Omit `--identity` to use your default SSH
-key or agent.
+`gcl join` connects over SSH using the single-use invite key, verifies the
+control plane's pinned SSH host public key, generates a dedicated local Ed25519
+device key (`~/.config/groupcloud/id_ed25519`), writes `config.json`,
+`kubeconfig`, `ssh_config`, and `known_hosts`, and adds an idempotent
+`Include ~/.config/groupcloud/ssh_config` line to `~/.ssh/config` (pass
+`--no-ssh-config` to opt out).
 
-Verify connectivity and inspect cluster status:
+### Manual setup (existing SSH key)
+
+If an admin registered your existing SSH public key with `gcl member add`,
+configure `gcl` directly against any control-plane public IP or hostname:
+
+```bash
+gcl init --gateway <cp-public-ip-or-host> --identity ~/.ssh/id_ed25519
+```
+
+Verify connectivity, inspect devices, and update `gcl`:
 
 ```bash
 gcl status
 gcl --json status | jq .
+gcl device list
+gcl device revoke old-laptop
+gcl self-update
 ```
 
 Every `gcl` command accepts `--json` for scripting.
@@ -40,9 +56,9 @@ Every `gcl` command accepts `--json` for scripting.
 ## Kubernetes workloads
 
 groupcloud never exposes the Kubernetes API server to the internet. `gcl proxy`
-opens a multiplexed SSH tunnel to the control-plane gateway and serves the API
-locally on `http://127.0.0.1:16443` so unmodified `kubectl` and `helm` work
-directly.
+opens a multiplexed SSH tunnel to the control-plane gateway (automatically
+failing over across HA control planes) and serves the API locally on
+`http://127.0.0.1:16443` so unmodified `kubectl` and `helm` work directly.
 
 ### Connect kubectl and Helm
 
@@ -185,32 +201,38 @@ until an active lease exists.
 
 ### Check out and connect
 
-Request a lease (default 7 days, maximum 30 days) targeting any box, your own
-hardware, a region, a site, or a specific node:
+Request a lease (default 7 days, maximum 30 days). By default (`Any` or
+`--region`), groupcloud picks a public-IP datacenter worker so you can connect
+directly without any VPN:
 
 ```bash
 gcl lease create
 gcl lease create --days 3
-gcl lease create --own --days 7
 gcl lease create --region us --days 5
 gcl lease create --site hetzner-fsn1 --days 2
+gcl lease create --own --days 7
 gcl lease create --node worker-gpu-01 --days 1
 ```
 
-`gcl lease create` prints the lease name, node tailnet IP, UID, expiration
-timestamp, and `ssh` command. Once `groupcloud-agent` applies the lease (a few
-seconds), connect directly over WireGuard with plain `ssh` and `scp`:
+`gcl lease create` automatically updates `~/.config/groupcloud/ssh_config` and
+`~/.config/groupcloud/known_hosts` with pinned host keys (`HostKeyAlias
+<node>.gc` so `dev.gc` can move between boxes without host-key mismatch
+warnings). Once `groupcloud-agent` applies the lease (a few seconds), connect
+directly with plain `ssh` and `scp`:
 
 ```bash
-ssh bob@100.64.0.12
-scp ./dataset.tar.gz bob@100.64.0.12:~/
+ssh dev.gc
+scp ./dataset.tar.gz dev.gc:~/
+
+# Or target a specific leased node by name
+ssh worker-01.gc
 ```
 
 ### List, renew, and release
 
 ```bash
 gcl lease list
-gcl --json lease list | jq '.[] | {lease_name, node_name, phase, expires_at}'
+gcl --json lease list | jq '.[] | {lease_name, node_name, public_ip, phase, expires_at}'
 gcl lease renew <lease-name> --days 7
 gcl lease release <lease-name>
 ```
@@ -225,7 +247,34 @@ released, the agent:
 2. Removes managed SSH keys and any sudoers rules.
 3. Deletes the Linux account, `/home/<username>`, and local files in `/tmp`,
    `/var/tmp`, and `/dev/shm`.
-4. Stops and disables `sshd` once the last lease on a worker ends.
+4. Flushes the `nftables` `lease_ssh` chain and stops/disables `sshd` once the
+   last lease on a worker ends.
+
+## Optional OS-level WireGuard (`gcl wg`)
+
+Most members never need WireGuard locally. Enroll optional OS-level WireGuard
+if you want direct SSH access to a NAT-bound home worker (`--site home`) or
+direct access to internal cluster services (`10.200.0.0/16`):
+
+```bash
+# Enroll this laptop (routes 10.200.0.0/16 via control planes by default)
+gcl wg enroll --output ~/groupcloud-wg0.conf
+
+# Optional: also peer directly with public datacenter workers (skip CP hairpin)
+gcl wg enroll --direct --output ~/groupcloud-wg0.conf
+
+# Bring up with wg-quick (or import into WireGuard macOS/Windows/Linux app)
+sudo wg-quick up ~/groupcloud-wg0.conf
+
+# Refresh peer list later, list enrolled WG devices, or revoke
+gcl wg config --output ~/groupcloud-wg0.conf
+gcl wg list
+gcl wg revoke <device-name>
+```
+
+Member WireGuard peers receive an address in `10.201.0.0/16`. Cluster nodes
+and pods are prevented by `nftables` from opening connections back to your
+laptop.
 
 ## Contributing and retiring nodes
 
@@ -235,15 +284,15 @@ LTS install.
 
 ### Join a worker
 
-Mint a single-use, 24-hour cloud-init zipfile bundle (defaults to
-`--site datacenter`; pass `--site home` for home machines, `--ttl-hours` to
+Mint a single-use, 24-hour WireGuard cloud-init zipfile bundle (defaults to
+`--site datacenter`; pass `--site home` for home NAT machines, `--ttl-hours` to
 override expiration from 1 to 168 hours, or `--raw` to write `cloud-init.sh`
 directly to stdout):
 
 ```bash
 gcl node init --site ovh-gra --region eu --name eu-box-01
 # Print the raw script directly (`node join` is accepted as an alias):
-gcl node init --site hetzner-fsn1 --region eu --name eu-box-01 --raw > cloud-init.sh
+gcl node init --site home --region us --name home-gpu-01 --raw > cloud-init.sh
 ```
 
 - **Cloud or dedicated server:** Unzip the bundle and paste `cloud-init.sh`
@@ -251,12 +300,12 @@ gcl node init --site hetzner-fsn1 --region eu --name eu-box-01 --raw > cloud-ini
 - **Home machine:** Copy `cloud-init.sh` to the fresh host and run
   `sudo bash cloud-init.sh`.
 
-The script removes vendor SSH keys and default accounts, disables SSH, enables
-`unattended-upgrades` and a tailnet-only `nftables` firewall, joins the
-tailnet, redeems the single-use `JoinToken` for `k3s` credentials and a
-SHA-256-verified `groupcloud-agent` binary, and starts `groupcloud-agent` and
-`k3s-agent`. `groupcloudd` admits the node and sets your `groupcloud.io/owner`
-and `groupcloud.io/site` labels automatically.
+The script removes vendor SSH keys and default accounts, stops and disables
+SSH, enables `unattended-upgrades` and a drop-all `nftables` firewall, brings
+up kernel WireGuard (`wg0`), redeems the single-use `JoinToken` over WireGuard
+for `k3s` credentials and a SHA-256-verified `groupcloud-agent` binary, and
+starts `groupcloud-agent` and `k3s-agent`. `groupcloudd` admits the node and
+sets your `groupcloud.io/owner` and `groupcloud.io/site` labels automatically.
 
 ### Monitor and retire
 
@@ -266,6 +315,6 @@ gcl node retire eu-box-01
 ```
 
 Retiring a node releases its active leases, cordons and drains non-DaemonSet
-workloads, deletes the Kubernetes `Node`, and removes the device from the
-tailnet. `groupcloudd` removes a vanished node automatically after the grace
-period (default 24 hours).
+workloads, deletes the Kubernetes `Node`, and removes its WireGuard peer from
+the cluster mesh. `groupcloudd` removes a vanished node automatically after the
+grace period (default 24 hours).

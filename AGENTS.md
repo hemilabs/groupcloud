@@ -40,8 +40,8 @@ Follow this discipline for every non-trivial change:
      - Ansible: `ansible-lint` and `ansible-playbook --syntax-check`
      - Python 3: `python3 -m py_compile` and strict typing and error handling
    - Validate changes across all applicable test tiers (Tier 1 unit and lint,
-     Tier 2 `k3s` + SSH integration, Tier 3 rootless QEMU/KVM + Headscale
-     E2E).
+     Tier 2 `k3s` + SSH integration, Tier 3 rootless QEMU/KVM + native
+     WireGuard E2E).
 
 5. **Clean up after yourself:**
    - Never leave untracked temporary files, stray VMs, dangling containers,
@@ -62,32 +62,39 @@ Follow this discipline for every non-trivial change:
 ## Language and repository conventions
 
 - **Rust:** Core binaries (`gcl`, `groupcloudd`, `groupcloud-agent`)
-  and shared libraries (`groupcloud-types`, `groupcloud-tailnet`).
+  and shared libraries (`groupcloud-types`, `groupcloud-wg`).
 - **Python 3:** Developer and CI orchestration and test scripts (for example,
-  the KVM + Headscale E2E harness).
+  the KVM + native WireGuard E2E harness).
 - **Bash:** Only where required for POSIX or cloud-init node bootstrapping
   (`scripts/`), always `set -euo pipefail` and `shellcheck`-clean.
-- **Ansible:** Control-plane bootstrap, host configuration, and upgrades
+- **Ansible:** Control-plane bootstrap, host configuration, and HA upgrades
   (`ansible/`).
 
 ## Core security invariants
 
 Never regress any of these invariants:
 
-- Only ports 80 and 443 on designated ingress nodes face the public internet;
-  everything else is tailnet-only.
-- Member devices reach nodes and the control plane over the tailnet; nodes and
-  pods cannot open connections to member devices.
-- Workers listen on no SSH port by default; SSH runs on `<tailscale-ip>:22`
-  only while active leases exist and only for leased accounts.
+- Only ports 80/443 on designated ingress nodes, UDP `51820` (WireGuard),
+  rate-limited key-only TCP `22` on control-plane nodes, and temporary
+  rate-limited key-only TCP `22` on leased public datacenter workers face the
+  public internet; `k3s` API (`6443`), internal node API (`8443`), and etcd
+  (`2379`/`2380`) stay on the cluster `wg0` mesh only.
+- Optional member WireGuard peers (`10.201.0.0/16`) may reach cluster nodes
+  (`10.200.0.0/16`), excluding internal CP daemon/etcd ports; `nftables` drops
+  connections initiated by cluster nodes or pods toward `10.201.0.0/16`.
+- Workers listen on no SSH port by default (`sshd` stopped and `nftables`
+  `lease_ssh` chain empty). Public datacenter workers open rate-limited
+  key-only TCP/22 only while active leases exist and only for leased accounts;
+  home/NAT workers bind `sshd` strictly to `<wg0-ip>:22` while leased.
 - Control-plane nodes accept only the restricted `groupcloud` OpenSSH gateway
-  (`AuthorizedKeysCommand` + `ForceCommand` + `restrict`) plus standing
-  `gc-admin` recovery SSH backed by a static synced keys file (and any active
-  leases).
+  (`AuthorizedKeysCommand` + `ForceCommand` + `restrict`, key-only) plus
+  standing `gc-admin` recovery SSH backed by a static synced keys file (and
+  any active leases).
 - Member pods run under Pod Security `baseline` (no `privileged`,
   `hostNetwork`, `hostPID`, `hostIPC`, or `hostPath`) and per-member
   `ResourceQuota`; only admins may run privileged or host-scoped pods.
 - Expired leases leave no running processes, sudoers rules, SSH keys,
-  accounts, or local user files on the box, even if disconnected from the
-  control plane.
-- Member revocation terminates access, leases, and workloads immediately.
+  accounts, or local user files on the box, and flush `lease_ssh` / stop
+  `sshd`, even if disconnected from the control plane.
+- Member revocation terminates proxy sessions, SSH access, WireGuard peers,
+  leases, and workloads immediately.

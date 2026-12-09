@@ -30,11 +30,19 @@ Planned Phase 2+ components that extend the core platform architecture in
   certificates. Allow members to publish services under a wildcard cluster
   domain and restrict custom domains to admins.
 
+## VPN-less home/NAT dev SSH (`ProxyCommand`)
+
+- **Control-plane `dial` subcommand:** Allow `ssh <home-node>.gc` to reach
+  leased home/NAT workers without enrolling optional OS-level WireGuard
+  (`gcl wg enroll`) by forwarding a restricted `ProxyCommand` stream through
+  the control-plane SSH gateway to `<worker-wg-ip>:22` for active lease
+  holders only.
+
 ## Metering and usage reporting
 
 - **Prometheus:** Deploy [Prometheus](https://prometheus.io/) to record
   per-member compute, GPU, and uncapped storage usage alongside node
-  contribution metrics, surfaced through `groupcloud` status reporting.
+  contribution metrics, surfaced through `gcl status` reporting.
 
 ## GPU scheduling
 

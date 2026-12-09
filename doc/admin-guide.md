@@ -1,18 +1,20 @@
 # Admin guide
 
-Cluster creation, member and node administration, upgrades, recovery, and
-maintenance for groupcloud admins (`admin: true` on the `Member` CRD).
+Cluster creation, member and node administration, WireGuard mesh operations,
+upgrades, recovery, and maintenance for groupcloud admins (`admin: true` on
+the `Member` CRD).
 
 ## Prerequisites
 
-Install these tools on your local machine (no Ansible, Python, or Rust
-toolchain is required for single-node bootstrap or day-to-day CLI operations):
+Install these tools on your local machine (no VPN, Tailscale, Ansible, Python,
+or Rust toolchain is required for cluster bootstrap or day-to-day CLI
+operations):
 
-- [Tailscale](https://tailscale.com/download) connected to the cluster tailnet.
 - OpenSSH (`ssh`).
 - `gcl`: download a release binary from
   [GitHub Releases](https://github.com/hemilabs/groupcloud/releases/latest) or
-  build from source with `cargo install --path crates/groupcloud`.
+  build from source with `cargo install --path crates/groupcloud`. Keep `gcl`
+  up to date with `gcl self-update`.
 - `kubectl` and `helm` for inspecting or deploying cluster-wide workloads.
 
 Control-plane hosts must run a fresh Debian 12 or Ubuntu 22.04/24.04/26.04 LTS
@@ -21,24 +23,11 @@ embedded etcd requires a stable quorum and holds cluster secrets.
 
 ## Create a cluster
 
-### Tailscale setup
+### Bootstrap node #1 (zero Ansible, zero VPN)
 
-Choose how `groupcloudd` interacts with your Tailscale tailnet:
-
-- **Dedicated tailnet (recommended):** `groupcloudd` reconciles the tailnet ACL
-  policy so member devices reach cluster nodes while nodes cannot open
-  connections to laptops. Create a Tailscale OAuth client with write scopes for
-  `auth_keys`, `devices:core`, and `policy_file`. `gcl clu finish` adds
-  `tag:groupcloud-cp` and `tag:groupcloud-node` to `tagOwners` and mints a
-  tagged auth key for node #1 automatically.
-- **Personal tailnet (`--unmanaged-tailnet`):** Pass `--unmanaged-tailnet` and
-  a Tailscale pre-auth key so `groupcloudd` leaves your existing tailnet ACLs
-  untouched.
-
-### Bootstrap node #1
-
-Node #1 runs the control plane (`k3s` server, embedded etcd, `groupcloudd`) and
-also serves as a schedulable worker by default.
+Node #1 runs the control plane (`k3s` server, embedded etcd, native kernel
+WireGuard `wg0` at `10.200.0.1/16`, `groupcloudd`) and also serves as a
+schedulable worker by default.
 
 ```bash
 # 1. Generate a secret-free Stage-1 cloud-init zipfile (interactive or via flags)
@@ -48,39 +37,58 @@ gcl clu init
 #    pasting your SSH public key and `cloud-init.sh` from `groupcloud-clu-init.zip`.
 #    (`cloud-init.sh` contains no secrets.)
 
-# 3. Finish bootstrap over SSH (sends Tailscale secrets over SSH stdin,
-#    verifies tailnet reachability before closing public port 22, and saves
-#    local CLI config and kubeconfig)
+# 3. Finish bootstrap over SSH (configures wg0, k3s, groupcloudd, verifies live
+#    SSH gateway reachability before applying lockdown, and saves local CLI
+#    config and kubeconfig)
 gcl clu finish ubuntu@<server-ip-or-hostname>
 
-# 4. Verify the 1-node cluster and add worker nodes #2+
+# 4. Verify the 1-node cluster, invite members, and add nodes #2+
 gcl status
+gcl doctor
+gcl member invite bob
 gcl node init
 ```
 
 `gcl clu init` stores non-secret bootstrap metadata in
-`~/.config/groupcloud/pending-cluster.json` for `gcl clu finish`. If
-`gcl clu finish` cannot reach `groupcloud@<cp-tailnet-ip>` from your laptop
-(for example, if Tailscale is not running locally), it leaves public SSH open
-and exits safely. Once Tailscale is connected, complete lockdown with:
+`~/.config/groupcloud/pending-cluster.json` for `gcl clu finish`. If the live
+gateway check fails before lockdown, `gcl clu finish` leaves bootstrap SSH
+open and exits safely; once resolved, complete lockdown with:
 
 ```bash
 gcl clu finish --lockdown-only ubuntu@<server-ip-or-hostname>
 ```
 
+### Add HA control-plane nodes (CP-2 and CP-3)
+
+Add additional datacenter control-plane nodes either via `gcl node init --role cp`
+(which pre-allocates a `10.200.0.x` WireGuard IP and joins both `wg0` and
+embedded `k3s` etcd) or via the Ansible HA playbooks below:
+
+```bash
+gcl node init --role cp --site ovh-gra --region eu --name cp-2
+gcl node init --role cp --site ovh-gra --region eu --name cp-3
+```
+
+Members' `gcl` clients automatically discover all active control-plane
+gateways for sequential failover.
+
 ## Add and retire nodes
 
-Mint a single-use, 24-hour worker join bundle (pass `--ttl-hours` from 1 to
-168, `--site home` for home NAT machines, or `--raw` to write `cloud-init.sh`
-directly to stdout; `gcl node join` is an alias):
+Mint a single-use, 24-hour WireGuard worker join bundle (pass `--ttl-hours`
+from 1 to 168, `--site home` for home NAT machines, or `--raw` to write
+`cloud-init.sh` directly to stdout; `gcl node join` is an alias):
 
 ```bash
 gcl node init --site ovh-gra --region eu --name worker-01
-gcl node init --site hetzner-fsn1 --region eu --name worker-01 --raw > cloud-init.sh
+gcl node init --site home --region us --name gpu-box --raw > cloud-init.sh
 ```
 
-Paste `cloud-init.sh` into the provider's User Data field on a fresh
-Debian/Ubuntu install, or run `sudo bash cloud-init.sh` on a home host.
+`groupcloudd` pre-allocates the node's WireGuard keypair and `10.200.x.y` IP
+and embeds them in `cloud-init.sh`; the server stores only the pending public
+key and IP on the short-lived `JoinToken`. Paste `cloud-init.sh` into the
+provider's User Data field on a fresh Debian/Ubuntu install, or run
+`sudo bash cloud-init.sh` on a home host. The node brings up `wg0` and redeems
+the token over WireGuard (no public HTTP enrollment endpoint).
 
 Inspect and retire nodes across the cluster:
 
@@ -91,34 +99,61 @@ gcl node retire worker-01
 
 Admins can retire any node; regular members can retire only their own. Retiring
 a node releases its active leases, cordons and drains non-DaemonSet workloads,
-deletes the Kubernetes `Node`, and removes the device from the tailnet.
-`groupcloudd` removes a vanished node automatically after the grace period
-(`GROUPCLOUD_VANISH_GRACE_SECS`, default 24 hours).
+deletes the Kubernetes `Node`, and removes its WireGuard peer from the cluster
+mesh. `groupcloudd` removes a vanished node automatically after the grace
+period (`GROUPCLOUD_VANISH_GRACE_SECS`, default 24 hours).
 
-## Manage members and quotas
+## Manage members, invites, devices, WireGuard peers, and quotas
 
-Invite each new member to the Tailscale tailnet, then register their SSH public
-key (use `--admin` to grant cluster admin privileges and `--email` for tailnet
-ACL mapping):
+### 1-string SSH invites (recommended)
+
+Mint a single-use, time-bounded `gc1_...` invite string (default 24h TTL, max
+168h) and send it to the member over chat. The invite embeds an ephemeral
+enrollment key, CP gateway endpoints, and pinned CP SSH host public keys:
 
 ```bash
-# Register a regular member
-gcl member add bob \
-  --ssh-key-file ~/keys/bob.pub \
-  --email bob@example.com
+# Invite a regular member
+gcl member invite bob
 
-# Register an admin
-gcl member add carol \
-  --ssh-key-file ~/keys/carol.pub \
-  --email carol@example.com \
-  --admin
+# Invite an admin (or add a second device for an existing member)
+gcl member invite carol --admin --ttl-hours 48
+
+# Inspect or revoke pending invites
+gcl member invites
+gcl member invite-revoke <invite-id>
+```
+
+### Direct SSH key registration and revocation
+
+Admins can also register existing SSH public keys directly:
+
+```bash
+gcl member add bob --ssh-key-file ~/keys/bob.pub
+gcl member add carol --ssh-key-file ~/keys/carol.pub --admin
 
 # List members (UID, admin flag, namespace, key count, status)
 gcl member list
 
-# Revoke immediately (kills proxy sessions, SSH access, leases, pods, nodes)
+# Revoke immediately (kills proxy sessions, SSH access, WG peers, leases, pods, nodes)
 gcl member remove bob
 ```
+
+### Audit devices, optional WireGuard peers, and stale-credential reaping
+
+`groupcloudd` tracks `last_seen` on every SSH device and optional member
+WireGuard peer, and automatically reaps entries unseen for
+`GROUPCLOUD_STALE_DEVICE_DAYS` (default `90` days) while refusing to reap the
+last active admin SSH key:
+
+```bash
+gcl device list --all
+gcl device revoke old-laptop --member bob
+
+gcl wg list --all
+gcl wg revoke old-laptop --member bob
+```
+
+### Per-member quotas
 
 Every member receives an isolated namespace (`gc-<username>`) with Pod Security
 Admission `baseline` and a `ResourceQuota` reconciled from their cluster-scoped
@@ -135,9 +170,10 @@ kubectl edit member bob
 
 ### Health checks and alerts
 
-Run `gcl doctor` to inspect node readiness, stale heartbeats, pending reboots
-(`/var/run/reboot-required`), agent and `k3s` version drift, vanished nodes,
-and leases expiring within 24 hours:
+Run `gcl doctor` to inspect node readiness, WireGuard mesh invariants
+(disjoint node/member subnets, CP public endpoints, peer keys), stale
+heartbeats, pending reboots (`/var/run/reboot-required`), agent and `k3s`
+version drift, vanished nodes, and leases expiring within 24 hours:
 
 ```bash
 gcl status
@@ -169,24 +205,27 @@ gcl upgrade --agent-version 0.2.0 --k3s-version v1.32.1+k3s1
 ### Control-plane recovery SSH
 
 Control-plane nodes maintain a standing `gc-admin` sudo account backed by a
-static synced keys file (`/etc/ssh/groupcloud_admin_keys`). Use it to recover
-control-plane hosts when `k3s`, etcd, or `groupcloudd` is down:
+static synced keys file (`/etc/ssh/groupcloud_admin_keys`). Use it over the
+CP's public SSH port (or `wg0` IP) to recover control-plane hosts when `k3s`,
+etcd, or `groupcloudd` is down:
 
 ```bash
-ssh gc-admin@<cp-tailnet-ip>
+ssh gc-admin@<cp-public-ip>
 sudo systemctl status k3s groupcloudd groupcloud-agent
+sudo wg show wg0
 ```
 
 ### Privileged worker leases
 
-Workers have no standing admin SSH. Inspect all active leases and check out a
-short-lived privileged (`--admin`) lease for root diagnostics or repairs:
+Workers have no standing admin SSH (port 22 is closed by default). Inspect all
+active leases and check out a short-lived privileged (`--admin`) lease for root
+diagnostics or repairs:
 
 ```bash
 gcl lease list --all
 gcl lease create --node worker-01 --days 1 --admin
 
-ssh alice@100.64.0.12
+ssh worker-01.gc
 sudo systemctl status k3s-agent
 
 # Release immediately when finished
@@ -228,7 +267,7 @@ upstream `k3s` and `kured` versions float on stable channels by default in
 ```bash
 cd ansible
 
-# Bootstrap a 1-node or 3-node HA control plane (embedded etcd)
+# Bootstrap a 1-node or 3-node HA control plane (native WireGuard wg0 + embedded etcd)
 ansible-playbook -i inventory.yml playbooks/bootstrap-control-plane.yml
 
 # Sequential rolling control-plane upgrade
