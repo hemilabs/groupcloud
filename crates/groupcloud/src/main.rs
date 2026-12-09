@@ -710,6 +710,7 @@ async fn main() -> Result<()> {
                 ..
             } => (
                 GatewayRequest::NodeJoin {
+                    role: groupcloud_types::NodeRole::Worker,
                     site: site.clone(),
                     region: region.clone(),
                     node_name_hint: name.clone(),
@@ -787,6 +788,13 @@ async fn main() -> Result<()> {
             GatewayResponse::Node(v) => serde_json::to_string_pretty(v)?,
             GatewayResponse::Lease(v) => serde_json::to_string_pretty(v)?,
             GatewayResponse::Leases(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Gateways(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Invite(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Invites(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::Devices(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::WgPeer(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::WgPeers(v) => serde_json::to_string_pretty(v)?,
+            GatewayResponse::WgClientConfig(v) => serde_json::to_string_pretty(v)?,
             GatewayResponse::Ok { .. } | GatewayResponse::Error(_) => {
                 serde_json::to_string_pretty(&resp)?
             }
@@ -982,6 +990,10 @@ fn print_human_response(resp: &GatewayResponse, raw_script: bool) {
         }
         GatewayResponse::Ok { message } => println!("{message}"),
         GatewayResponse::Error(err) => eprintln!("Error [{}]: {}", err.code, err.message),
+        other => println!(
+            "{}",
+            serde_json::to_string_pretty(other).unwrap_or_default()
+        ),
     }
 }
 

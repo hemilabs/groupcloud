@@ -42,6 +42,21 @@ impl Default for ResourceQuotaSpec {
     }
 }
 
+/// An enrolled member device key tracked for per-device revocation and stale-device reaping.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceKey {
+    /// Human-readable device name (unique per member, e.g. `laptop-mbp`).
+    pub name: String,
+    /// Canonical OpenSSH public key line (`<type> <base64>`).
+    pub ssh_public_key: String,
+    /// Timestamp when this device was enrolled or added.
+    pub enrolled_at: DateTime<Utc>,
+    /// Timestamp of the last authenticated gateway activity from this device/member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<DateTime<Utc>>,
+}
+
 /// A cluster member registered by an admin.
 #[derive(CustomResource, Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[kube(
@@ -62,7 +77,10 @@ pub struct MemberSpec {
     pub admin: bool,
     /// Authorized OpenSSH public key lines for CLI gateway, dev leases, and (if admin) admin SSH.
     pub ssh_public_keys: Vec<String>,
-    /// Optional Tailscale login email for tailnet ACL mapping.
+    /// Named per-device SSH keys with enrollment and `last_seen` timestamps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceKey>,
+    /// Legacy optional email field (retained for backwards-compatible CRD decoding).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet_email: Option<String>,
     /// Resource quota enforced on the member's namespace.
@@ -89,11 +107,110 @@ impl Member {
     pub fn namespace_name(&self) -> String {
         member_namespace_name(&self.spec.username)
     }
+
+    /// Returns the deduplicated union of raw `ssh_public_keys` and named `devices` keys.
+    pub fn effective_ssh_keys(&self) -> Vec<String> {
+        let mut keys =
+            Vec::with_capacity(self.spec.ssh_public_keys.len() + self.spec.devices.len());
+        for k in &self.spec.ssh_public_keys {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        for d in &self.spec.devices {
+            if !keys.contains(&d.ssh_public_key) {
+                keys.push(d.ssh_public_key.clone());
+            }
+        }
+        keys
+    }
 }
 
 /// Returns `gc-<username>` for a member's dedicated Kubernetes namespace.
 pub fn member_namespace_name(username: &str) -> String {
     format!("{MEMBER_NAMESPACE_PREFIX}{username}")
+}
+
+/// Single-use, time-bounded member/device invite redeemed over the control-plane SSH gateway.
+#[derive(CustomResource, Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[kube(
+    group = "groupcloud.io",
+    version = "v1alpha1",
+    kind = "MemberInvite",
+    plural = "memberinvites",
+    status = "MemberInviteStatus"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberInviteSpec {
+    /// Unique invite identifier (matches `metadata.name`).
+    pub invite_id: String,
+    /// Target member username (created on redeem if not yet present).
+    pub member: String,
+    /// Whether redeeming this invite grants admin status when creating a new member.
+    #[serde(default)]
+    pub admin: bool,
+    /// Canonical OpenSSH public key derived from the single-use ephemeral invite seed.
+    pub ephemeral_ssh_pubkey: String,
+    /// Admin username who minted this invite.
+    pub issued_by: String,
+    /// Absolute expiration timestamp after which redemption fails.
+    pub expires_at: DateTime<Utc>,
+    /// Set true when explicitly revoked before redemption.
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberInviteStatus {
+    #[serde(default)]
+    pub consumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_device: Option<String>,
+}
+
+/// Optional OS-level `WireGuard` peer enrolled by a member (`10.201.0.0/16`).
+#[derive(CustomResource, Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[kube(
+    group = "groupcloud.io",
+    version = "v1alpha1",
+    kind = "WgPeer",
+    plural = "wgpeers",
+    status = "WgPeerStatus"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct WgPeerSpec {
+    /// Owning member username.
+    pub member: String,
+    /// Human-readable device name (e.g. `laptop-mbp`).
+    pub device_name: String,
+    /// Allocated IPv4 address from the dedicated member `WireGuard` subnet (`10.201.0.0/16`).
+    pub wg_ip: String,
+    /// Standard base64 Curve25519 `WireGuard` public key.
+    pub wg_public_key: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// When true, this member peer is also registered on public datacenter workers for direct P2P.
+    #[serde(default)]
+    pub direct: bool,
+    /// Set true when revoked by the member, an admin, or the stale-peer reaper.
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WgPeerStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+const fn default_worker_role() -> NodeRole {
+    NodeRole::Worker
 }
 
 /// Single-use, short-lived node enrollment token minted by `groupcloudd`.
@@ -111,6 +228,9 @@ pub struct JoinTokenSpec {
     pub token_hash: String,
     /// Member username who requested this join token.
     pub owner: String,
+    /// Target cluster role (`worker` or `control-plane`).
+    #[serde(default = "default_worker_role")]
+    pub role: NodeRole,
     /// Declared failure-domain site (e.g., `hetzner-fsn1`, `home`).
     pub site: String,
     /// Optional coarse geographic region (e.g., `eu`, `us-east`).
@@ -119,9 +239,15 @@ pub struct JoinTokenSpec {
     /// Optional suggested hostname for the joining node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_name_hint: Option<String>,
-    /// Expiration timestamp after which redemption fails.
+    /// Pre-allocated node `WireGuard` IPv4 address (`10.200.0.0/16`).
+    #[serde(default)]
+    pub wg_ip: String,
+    /// Pending node `WireGuard` public key (private key exists only in the single-use cloud-init script).
+    #[serde(default)]
+    pub wg_public_key: String,
+    /// Expiration timestamp after which redemption fails and the pending WG peer is pruned.
     pub expires_at: DateTime<Utc>,
-    /// Optional provider ID of the paired single-use Tailscale auth key.
+    /// Legacy optional provider key ID (deprecated; unused under native `WireGuard`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet_key_id: Option<String>,
 }
@@ -166,7 +292,7 @@ pub enum NodePhase {
     Vanished,
 }
 
-/// Tracks a node enrolled into groupcloud, its owner, site, agent credentials, and lifecycle.
+/// Tracks a node enrolled into groupcloud, its owner, site, `WireGuard` identity, and lifecycle.
 #[derive(CustomResource, Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[kube(
     group = "groupcloud.io",
@@ -185,7 +311,24 @@ pub struct ManagedNodeSpec {
     pub role: NodeRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
+    /// Node overlay `WireGuard` IPv4 address (`10.200.0.0/16`).
     pub tailnet_ip: String,
+    /// Standard base64 Curve25519 `WireGuard` public key for this node's `wg0` interface.
+    #[serde(default)]
+    pub wg_public_key: String,
+    /// Publicly routable IPv4/hostname if this node is directly reachable from the internet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ip: Option<String>,
+    /// Public `WireGuard` UDP endpoint (`<public_ip>:51820`) when inbound UDP is reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_endpoint: Option<String>,
+    /// Node's OpenSSH Ed25519 host public key reported by `groupcloud-agent` for zero-TOFU SSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host_pubkey: Option<String>,
+    /// True when this node is behind NAT or lacks an inbound-reachable `WireGuard` UDP port.
+    #[serde(default)]
+    pub behind_nat: bool,
+    /// Legacy optional provider device ID (deprecated; unused under native `WireGuard`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet_device_id: Option<String>,
     /// SHA-256 hex digest of this node's bearer credential for `/agent/sync`.

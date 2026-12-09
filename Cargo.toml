@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/groupcloud-types",
+    "crates/groupcloud-wg",
     "crates/groupcloud-tailnet",
     "crates/groupcloudd",
     "crates/groupcloud-agent",
@@ -34,7 +35,9 @@ axum = "0.8"
 base64 = "0.22"
 bytes = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
+ciborium = "0.2"
 clap = { version = "4.5", features = ["derive", "env"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures = "0.3"
 hex = "0.4"
 http = "1.2"
@@ -59,6 +62,7 @@ tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.12", features = ["v4"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 yamux = "0.13"
 groupcloud-types = { path = "crates/groupcloud-types" }
 groupcloud-tailnet = { path = "crates/groupcloud-tailnet" }

@@ -5,7 +5,7 @@ use chrono::{Duration, Utc};
 use groupcloud_tailnet::MockTailnetProvider;
 use groupcloud_types::{
     AgentSyncRequest, EnrollRequest, GatewayRequest, GatewayResponse, HealthSeverity, LeaseTarget,
-    NodePhase, MIN_UID,
+    NodePhase, NodeRole, MIN_UID,
 };
 use groupcloudd::service::{GroupcloudService, ServiceConfig};
 use groupcloudd::store::{MemoryStateStore, StateStore};
@@ -190,6 +190,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
         .handle_gateway_rpc(
             "bob",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "home".to_string(),
                 region: Some("us-east".to_string()),
                 node_name_hint: Some("bob-gpu-01".to_string()),
@@ -213,6 +214,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.10".to_string(),
             tailnet_device_id: Some("dev-10".to_string()),
+            ..EnrollRequest::default()
         })
         .await
         .expect("enroll");
@@ -228,7 +230,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             hostname: "evil".to_string(),
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.99".to_string(),
-            tailnet_device_id: None,
+            ..EnrollRequest::default()
         })
         .await;
     assert!(replay.is_err());
@@ -246,10 +248,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             AgentSyncRequest {
                 node_name: "bob-gpu-01".to_string(),
                 agent_version: "0.1.0".to_string(),
-                k3s_version: None,
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await;
@@ -263,9 +262,7 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
                 node_name: "bob-gpu-01".to_string(),
                 agent_version: "0.1.0".to_string(),
                 k3s_version: Some("v1.31.4+k3s1".to_string()),
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -327,10 +324,8 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             AgentSyncRequest {
                 node_name: "bob-gpu-01".to_string(),
                 agent_version: "0.1.0".to_string(),
-                k3s_version: None,
                 active_leases: vec![lease.lease_name.clone()],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -354,10 +349,9 @@ async fn join_enroll_single_use_and_lease_lifecycle() {
             AgentSyncRequest {
                 node_name: "bob-gpu-01".to_string(),
                 agent_version: "0.1.0".to_string(),
-                k3s_version: None,
                 active_leases: vec![admin_lease.lease_name.clone()],
                 cleaned_leases: vec![lease.lease_name],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -378,6 +372,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
         .handle_gateway_rpc(
             "alice",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "hetzner-fsn1".to_string(),
                 region: Some("eu".to_string()),
                 node_name_hint: Some("worker-eu-1".to_string()),
@@ -392,6 +387,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
         .handle_gateway_rpc(
             "alice",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "hetzner-fsn1".to_string(),
                 region: None,
                 node_name_hint: Some("never-joined".to_string()),
@@ -407,6 +403,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.20".to_string(),
             tailnet_device_id: Some("dev-eu-1".to_string()),
+            ..EnrollRequest::default()
         })
         .await
         .expect("enroll");
@@ -416,10 +413,7 @@ async fn reconciler_handles_vanished_node_and_expired_join_token() {
             AgentSyncRequest {
                 node_name: "worker-eu-1".to_string(),
                 agent_version: "0.1.0".to_string(),
-                k3s_version: None,
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -466,6 +460,7 @@ async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
                 .handle_gateway_rpc(
                     "alice",
                     GatewayRequest::NodeJoin {
+                        role: NodeRole::Worker,
                         site: "hetzner-fsn1".to_string(),
                         region: Some("eu".to_string()),
                         node_name_hint: Some(name.clone()),
@@ -481,7 +476,7 @@ async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
                 hostname: name,
                 arch: "x86_64".to_string(),
                 tailnet_ip: ip,
-                tailnet_device_id: None,
+                ..EnrollRequest::default()
             })
             .await
             .expect("enroll")
@@ -499,9 +494,7 @@ async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
                 node_name: w.node_name.clone(),
                 agent_version: "0.1.0".to_string(),
                 k3s_version: Some(ver.to_string()),
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -525,9 +518,8 @@ async fn doctor_detects_all_health_findings_and_reports_reboot_required() {
             node_name: "worker-1".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("k3s version v1.31.4+k3s1 (abc123)".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: true,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -662,6 +654,7 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
         .handle_gateway_rpc(
             "alice",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "dc".to_string(),
                 region: None,
                 node_name_hint: Some("worker-a".to_string()),
@@ -678,7 +671,7 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             hostname: "worker-a".to_string(),
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.50".to_string(),
-            tailnet_device_id: None,
+            ..EnrollRequest::default()
         })
         .await
         .expect("enroll");
@@ -690,9 +683,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             node_name: "worker-a".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("v1.31.4+k3s1".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: false,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -708,9 +700,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             node_name: "worker-a".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("v1.31.4+k3s1".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: true,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -739,9 +730,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             node_name: "worker-a".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("v1.31.4+k3s1".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: false,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -757,9 +747,8 @@ async fn alert_webhook_fires_on_degraded_transition_and_deduplicates_ticks() {
             node_name: "worker-a".to_string(),
             agent_version: "0.1.0".to_string(),
             k3s_version: Some("v1.31.4+k3s1".to_string()),
-            active_leases: vec![],
-            cleaned_leases: vec![],
             reboot_required: true,
+            ..AgentSyncRequest::default()
         },
     )
     .await
@@ -802,6 +791,7 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
             .handle_gateway_rpc(
                 "alice",
                 GatewayRequest::NodeJoin {
+                    role: NodeRole::Worker,
                     site: "dc".to_string(),
                     region: None,
                     node_name_hint: Some(name.to_string()),
@@ -818,7 +808,7 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
                 hostname: name.to_string(),
                 arch: "x86_64".to_string(),
                 tailnet_ip: ip.to_string(),
-                tailnet_device_id: None,
+                ..EnrollRequest::default()
             })
             .await
             .expect("enroll");
@@ -828,9 +818,7 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
                 node_name: name.to_string(),
                 agent_version: "0.1.0".to_string(),
                 k3s_version: Some("v1.31.4+k3s1".to_string()),
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await
@@ -946,9 +934,7 @@ async fn cluster_upgrade_enforces_admin_validates_inputs_and_schedules_rollout()
                 node_name: "worker-1".to_string(),
                 agent_version: "0.1.0".to_string(),
                 k3s_version: Some("v1.31.4+k3s1".to_string()),
-                active_leases: vec![],
-                cleaned_leases: vec![],
-                reboot_required: false,
+                ..AgentSyncRequest::default()
             },
         )
         .await

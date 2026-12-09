@@ -107,6 +107,11 @@ async fn main() -> Result<()> {
                     active_leases: reconciler.active_lease_names(),
                     cleaned_leases: reconciler.cleaned_lease_names(),
                     reboot_required: reconciler.reboot_required(),
+                    ssh_host_pubkey: None,
+                    public_ip: None,
+                    wg_endpoint: None,
+                    behind_nat: None,
+                    seen_member_wg_keys: vec![],
                 };
                 match http
                     .post(&sync_url)

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use groupcloud_tailnet::MockTailnetProvider;
 use groupcloud_types::{
     sha256_bytes_hex, AgentSyncRequest, EnrollRequest, EnrollResponse, GatewayRequest,
-    GatewayResponse,
+    GatewayResponse, NodeRole,
 };
 use groupcloudd::gateway::{
     fetch_authorized_keys, forward_rpc_line, run_yamux_k8s_bridge, serve_unix_gateway, DuplexIo,
@@ -92,6 +92,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
         .handle_gateway_rpc(
             "alice",
             GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
                 site: "datacenter-a".to_string(),
                 region: Some("us".to_string()),
                 node_name_hint: Some("worker-a1".to_string()),
@@ -112,7 +113,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
             hostname: "worker-a1".to_string(),
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.15".to_string(),
-            tailnet_device_id: None,
+            ..EnrollRequest::default()
         })
         .send()
         .await
@@ -129,7 +130,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
             hostname: "worker-a1".to_string(),
             arch: "x86_64".to_string(),
             tailnet_ip: "100.64.0.15".to_string(),
-            tailnet_device_id: None,
+            ..EnrollRequest::default()
         })
         .send()
         .await
@@ -160,10 +161,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
         .json(&AgentSyncRequest {
             node_name: "worker-a1".to_string(),
             agent_version: "0.1.0".to_string(),
-            k3s_version: None,
-            active_leases: vec![],
-            cleaned_leases: vec![],
-            reboot_required: false,
+            ..AgentSyncRequest::default()
         })
         .send()
         .await
@@ -176,10 +174,7 @@ async fn node_api_enroll_binary_download_and_agent_sync() {
         .json(&AgentSyncRequest {
             node_name: "worker-a1".to_string(),
             agent_version: "0.1.0".to_string(),
-            k3s_version: None,
-            active_leases: vec![],
-            cleaned_leases: vec![],
-            reboot_required: false,
+            ..AgentSyncRequest::default()
         })
         .send()
         .await

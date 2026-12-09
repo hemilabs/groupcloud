@@ -209,6 +209,11 @@ impl GroupcloudService {
                 role: NodeRole::ControlPlane,
                 arch: Some(std::env::consts::ARCH.to_string()),
                 tailnet_ip: tailnet_ip.to_string(),
+                wg_public_key: String::new(),
+                public_ip: None,
+                wg_endpoint: None,
+                ssh_host_pubkey: None,
+                behind_nat: false,
                 tailnet_device_id: None,
                 agent_token_hash: sha256_hex(agent_token),
                 retired: false,
@@ -326,6 +331,7 @@ impl GroupcloudService {
                 ))
             }
             GatewayRequest::NodeJoin {
+                role: _,
                 site,
                 region,
                 node_name_hint,
@@ -387,6 +393,9 @@ impl GroupcloudService {
                     message: format!("scheduled upgrade on {scheduled} node(s)"),
                 })
             }
+            _ => Err(ServiceError::BadRequest(
+                "operation not yet enabled in this phase".to_string(),
+            )),
         }
     }
 
@@ -419,6 +428,7 @@ impl GroupcloudService {
             member_count: active_members,
             node_count: active_nodes,
             active_lease_count: active_leases,
+            gateways: vec![],
         }))
     }
 
@@ -460,6 +470,7 @@ impl GroupcloudService {
                 uid: next_uid,
                 admin,
                 ssh_public_keys: normalized_keys,
+                devices: vec![],
                 tailnet_email,
                 quota: quota.unwrap_or_default(),
                 revoked: false,
@@ -581,9 +592,12 @@ impl GroupcloudService {
             JoinTokenSpec {
                 token_hash,
                 owner: caller.spec.username.clone(),
+                role: NodeRole::Worker,
                 site: site.to_string(),
                 region,
                 node_name_hint: node_name_hint.clone(),
+                wg_ip: String::new(),
+                wg_public_key: String::new(),
                 expires_at,
                 tailnet_key_id: Some(minted_ts.id),
             },
@@ -609,7 +623,9 @@ impl GroupcloudService {
         Ok(NodeJoinSnippet {
             token_name,
             owner: caller.spec.username.clone(),
+            role: NodeRole::Worker,
             site: site.to_string(),
+            wg_ip: String::new(),
             expires_at,
             cloud_init_script,
         })
@@ -690,6 +706,11 @@ impl GroupcloudService {
                 role: NodeRole::Worker,
                 arch: Some(arch.to_string()),
                 tailnet_ip: req.tailnet_ip,
+                wg_public_key: req.wg_public_key.unwrap_or_default(),
+                public_ip: req.public_ip,
+                wg_endpoint: req.wg_endpoint,
+                ssh_host_pubkey: req.ssh_host_pubkey,
+                behind_nat: req.behind_nat,
                 tailnet_device_id: req.tailnet_device_id,
                 agent_token_hash,
                 retired: false,
@@ -715,6 +736,7 @@ impl GroupcloudService {
         Ok(EnrollResponse {
             node_name: raw_node_name,
             owner: token.spec.owner,
+            role: token.spec.role,
             site: token.spec.site,
             region: token.spec.region,
             k3s_url: self.config.k3s_server_url.clone(),
@@ -722,6 +744,8 @@ impl GroupcloudService {
             agent_token,
             agent_binary_url: format!("{base}/agent/binary/{arch}"),
             agent_binary_sha256: agent_sha256,
+            daemon_binary_url: None,
+            daemon_binary_sha256: None,
         })
     }
 
@@ -863,8 +887,10 @@ impl GroupcloudService {
             server_time: now,
             role: node.spec.role,
             tailnet_ip: node.spec.tailnet_ip,
+            public_ssh_enabled: node.spec.role == NodeRole::ControlPlane || !node.spec.behind_nat,
             desired_leases,
             admin_ssh_keys,
+            wg_config: None,
             target_agent_version: node.spec.target_agent_version,
             target_agent_url,
             target_agent_sha256,
@@ -1568,6 +1594,9 @@ fn node_summary(n: &ManagedNode) -> NodeSummary {
         region: n.spec.region.clone(),
         role: n.spec.role,
         tailnet_ip: n.spec.tailnet_ip.clone(),
+        public_ip: n.spec.public_ip.clone(),
+        behind_nat: n.spec.behind_nat,
+        ssh_host_pubkey: n.spec.ssh_host_pubkey.clone(),
         phase: st.map_or_default(|s| s.phase),
         ready: st.is_some_and(|s| s.ready),
         agent_version: st.and_then(|s| s.agent_version.clone()),
@@ -1583,6 +1612,9 @@ fn lease_summary(l: &Lease, tailnet_ip: Option<String>) -> LeaseSummary {
         uid: l.spec.uid,
         node_name: l.spec.node_name.clone(),
         tailnet_ip,
+        public_ip: None,
+        behind_nat: false,
+        ssh_host_pubkey: None,
         privileged: l.spec.privileged,
         phase: l.status.as_ref().map_or_default(|s| s.phase),
         expires_at: l.spec.expires_at,
