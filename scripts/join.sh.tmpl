@@ -136,11 +136,26 @@ wg-quick up wg0
 systemctl enable wg-quick@wg0 2>/dev/null || true
 WG_PUBKEY="$(wg pubkey </etc/wireguard/wg0.key)"
 
+is_private_ipv4() {
+  case "$1" in
+    10.*|127.*|169.254.*|192.168.*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 DETECTED_IP=""
 if [[ "${SITE}" != "home" ]]; then
   FIRST_CP_IP="$(printf '%s' "${CP_PEERS_B64}" | base64 -d | awk -F'[=:]' '/^Endpoint[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print $2; exit}' || true)"
   [[ -n "${FIRST_CP_IP}" ]] && DETECTED_IP="$(ip -4 route get "${FIRST_CP_IP}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
   [[ -z "${DETECTED_IP}" ]] && DETECTED_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  # On 1:1 NAT clouds (AWS/GCP/OCI), interface src is RFC1918 while CP is public: resolve real public IPv4 or fall back to NAT mode.
+  if [[ -n "${DETECTED_IP}" ]] && is_private_ipv4 "${DETECTED_IP}" && { [[ -z "${FIRST_CP_IP}" ]] || ! is_private_ipv4 "${FIRST_CP_IP}"; }; then
+    EXT_IP="$(curl -4fsSL --max-time 3 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${EXT_IP}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && ! is_private_ipv4 "${EXT_IP}"; then
+      DETECTED_IP="${EXT_IP}"
+    else
+      DETECTED_IP=""
+    fi
+  fi
 fi
 BEHIND_NAT="true"; PUBLIC_IP=""; WG_ENDPOINT=""
 if [[ "${SITE}" != "home" && -n "${DETECTED_IP}" ]]; then

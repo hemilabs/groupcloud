@@ -323,28 +323,6 @@ impl LeaseReconciler {
         self.public_ssh_enabled = resp.public_ssh_enabled;
         self.cache.public_ssh_enabled = resp.public_ssh_enabled;
 
-        // 0. Reconcile kernel WireGuard peers (+ healthy CP relay selection).
-        if let Some(ref desired_wg) = resp.wg_config {
-            let handshakes = self
-                .backend
-                .wg_latest_handshakes(&self.wg_interface)
-                .unwrap_or_default();
-            let chosen = select_healthy_relay_cp_sticky(
-                desired_wg,
-                self.active_relay_cp.as_deref(),
-                &handshakes,
-                now.timestamp(),
-            );
-            let effective = apply_relay_failover(desired_wg, chosen.as_deref());
-            self.backend.reconcile_wireguard(
-                &self.wg_interface,
-                &self.wg_private_key_path,
-                &effective,
-            )?;
-            self.last_wg_config = Some(desired_wg.clone());
-            self.active_relay_cp = chosen;
-        }
-
         // Filter out any desired leases already expired by local clock or server clock.
         let effective_now = now.max(resp.server_time);
         let mut desired_map: BTreeMap<String, AgentLeaseSpec> = BTreeMap::new();
@@ -419,6 +397,37 @@ impl LeaseReconciler {
         // 7. Persist updated lease cache to disk.
         self.cache.active = desired_map;
         save_cache(&self.cache_path, &self.cache)?;
+
+        // 7b. Reconcile kernel WireGuard peers (+ sticky healthy CP relay selection) AFTER
+        // lease teardown, sshd/nftables sync, and CP admin key sync. Log and continue on
+        // WireGuard errors so a broken wg0 interface can never block immediate lease revocation.
+        if let Some(ref desired_wg) = resp.wg_config {
+            let handshakes = self
+                .backend
+                .wg_latest_handshakes(&self.wg_interface)
+                .unwrap_or_default();
+            let chosen = select_healthy_relay_cp_sticky(
+                desired_wg,
+                self.active_relay_cp.as_deref(),
+                &handshakes,
+                now.timestamp(),
+            );
+            let effective = apply_relay_failover(desired_wg, chosen.as_deref());
+            if let Err(e) = self.backend.reconcile_wireguard(
+                &self.wg_interface,
+                &self.wg_private_key_path,
+                &effective,
+            ) {
+                warn!(
+                    interface = %self.wg_interface,
+                    error = %e,
+                    "WireGuard peer reconciliation failed (lease/sshd state still reconciled)"
+                );
+            } else {
+                self.active_relay_cp = chosen;
+            }
+            self.last_wg_config = Some(desired_wg.clone());
+        }
 
         // 8. Check for agent self-upgrade and k3s upgrade directives.
         let mut directives = ReconcileDirectives::default();

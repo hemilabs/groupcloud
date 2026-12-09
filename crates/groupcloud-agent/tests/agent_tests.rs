@@ -574,3 +574,63 @@ fn offline_expiry_downgrades_sudoers_when_privileged_lease_expires_before_unpriv
         "sudoers privilege must be removed offline when privileged lease expires"
     );
 }
+
+#[test]
+fn wireguard_sync_error_never_blocks_lease_revocation_cleanup() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockSystemBackend::default());
+    let mut rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "10.200.1.60".to_string(),
+        tmp.path().join("leases.json"),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    let now = Utc::now();
+    let active_resp = AgentSyncResponse {
+        server_time: now,
+        role: NodeRole::Worker,
+        tailnet_ip: "10.200.1.60".to_string(),
+        public_ssh_enabled: true,
+        desired_leases: vec![AgentLeaseSpec {
+            lease_name: "lease-bob-1".to_string(),
+            username: "bob".to_string(),
+            uid: 10_001,
+            privileged: false,
+            ssh_public_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey".to_string()],
+            expires_at: now + Duration::hours(24),
+        }],
+        admin_ssh_keys: vec![],
+        wg_config: Some(WgInterfaceConfig {
+            wg_ip: "10.200.1.60".to_string(),
+            listen_port: 51820,
+            peers: vec![],
+            relay_cidrs: vec![],
+            cp_relay_pubkeys: vec![],
+        }),
+        target_agent_version: None,
+        target_agent_url: None,
+        target_agent_sha256: None,
+        target_k3s_version: None,
+    };
+    rec.reconcile_from_server(&active_resp, now)
+        .expect("initial reconcile");
+    assert!(backend.snapshot().users.contains_key("bob"));
+    assert!(backend.snapshot().sshd_running);
+    assert!(backend.snapshot().public_ssh_nft_open);
+
+    // Simulate broken wg0 (wg syncconf error) at the same time bob's lease is revoked!
+    backend.set_fail_wg(true);
+    let revoked_resp = AgentSyncResponse {
+        desired_leases: vec![],
+        ..active_resp
+    };
+    rec.reconcile_from_server(&revoked_resp, now + Duration::seconds(10))
+        .expect("lease revocation must still succeed despite WG failure");
+    let snap = backend.snapshot();
+    assert!(!snap.users.contains_key("bob"));
+    assert!(!snap.sshd_running);
+    assert!(!snap.public_ssh_nft_open);
+}

@@ -1522,3 +1522,76 @@ async fn enrollment_blocks_node_overwrite_public_ip_injection_and_last_admin_rem
         .await;
     assert!(inject_err.is_err(), "injected public_ip must be rejected");
 }
+
+#[tokio::test]
+async fn duplicate_device_name_error_does_not_burn_single_use_invite() {
+    let (svc, _store, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    bootstrap_cp1(&svc).await;
+
+    // Mint first invite for bob and redeem with device "laptop".
+    let GatewayResponse::Invite(inv1) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberInvite {
+                username: "bob".to_string(),
+                admin: false,
+                ttl_hours: Some(24),
+            },
+        )
+        .await
+    else {
+        panic!("expected invite 1");
+    };
+    svc.handle_member_enroll(
+        &inv1.invite_id,
+        MemberEnrollRequest {
+            device_name: "laptop".to_string(),
+            ssh_public_key: make_ed25519_key(2),
+        },
+    )
+    .await
+    .expect("first enroll");
+
+    // Mint second invite for bob's second machine.
+    let GatewayResponse::Invite(inv2) = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberInvite {
+                username: "bob".to_string(),
+                admin: false,
+                ttl_hours: Some(24),
+            },
+        )
+        .await
+    else {
+        panic!("expected invite 2");
+    };
+
+    // Accidentally colliding with existing device name "laptop" MUST fail WITHOUT consuming inv2!
+    let dup_err = svc
+        .handle_member_enroll(
+            &inv2.invite_id,
+            MemberEnrollRequest {
+                device_name: "laptop".to_string(),
+                ssh_public_key: make_ed25519_key(3),
+            },
+        )
+        .await;
+    assert!(dup_err.is_err(), "duplicate device name must fail");
+
+    // Retrying inv2 with a distinct device name "desktop" MUST succeed!
+    let retry_ok = svc
+        .handle_member_enroll(
+            &inv2.invite_id,
+            MemberEnrollRequest {
+                device_name: "desktop".to_string(),
+                ssh_public_key: make_ed25519_key(3),
+            },
+        )
+        .await
+        .expect("retry with distinct device name should succeed");
+    assert_eq!(retry_ok.device_name, "desktop");
+}

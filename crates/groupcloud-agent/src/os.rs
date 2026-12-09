@@ -176,6 +176,42 @@ fn ensure_wg_peer_routes(interface: &str, local_wg_ip: &str, cfg: &WgInterfaceCo
     }
 }
 
+/// Checks whether the live kernel `WireGuard` interface currently has the exact desired
+/// peer public keys and `AllowedIPs` sets. Returns `false` if `wg0` restarted and dropped
+/// peers (e.g. after an Ansible run or manual restart) so `reconcile_wireguard` immediately
+/// re-applies `wg syncconf` instead of trusting a stale in-memory cache.
+fn live_wg_matches_desired(interface: &str, cfg: &WgInterfaceConfig) -> bool {
+    let Ok(out) = run_cmd("wg", &["show", interface, "allowed-ips"]) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let mut live: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pk) = parts.next() else {
+            continue;
+        };
+        let ips: std::collections::BTreeSet<String> = parts
+            .filter(|s| *s != "(none)")
+            .map(str::to_string)
+            .collect();
+        live.insert(pk.to_string(), ips);
+    }
+    let mut desired: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for peer in &cfg.peers {
+        let ips: std::collections::BTreeSet<String> = peer
+            .allowed_ips
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        desired.insert(peer.public_key.clone(), ips);
+    }
+    live == desired
+}
+
 /// Real Linux host implementation invoked by `groupcloud-agent` running as root under systemd.
 #[derive(Debug, Default)]
 pub struct LinuxSystemBackend {
@@ -661,7 +697,9 @@ impl SystemBackend for LinuxSystemBackend {
 
         {
             let guard = self.last_wg_syncconf.lock().expect("wg lock");
-            if guard.as_deref() == Some(rendered.as_str()) {
+            if guard.as_deref() == Some(rendered.as_str())
+                && live_wg_matches_desired(interface, cfg)
+            {
                 return Ok(());
             }
         }
@@ -808,6 +846,7 @@ pub struct MockOsState {
     pub upgraded_k3s_version: Option<String>,
     pub upgraded_k3s_install_url: Option<String>,
     pub reboot_required: bool,
+    pub fail_wg: bool,
 }
 
 /// In-memory OS backend for deterministic unit testing of lease, `nftables`, and `WireGuard` reconciliation.
@@ -833,6 +872,10 @@ impl MockSystemBackend {
         self.state.lock().expect("lock").ssh_host_pubkey = pubkey;
     }
 
+    pub fn set_fail_wg(&self, fail: bool) {
+        self.state.lock().expect("lock").fail_wg = fail;
+    }
+
     pub fn snapshot(&self) -> MockOsState {
         let guard = self.state.lock().expect("lock");
         MockOsState {
@@ -849,6 +892,7 @@ impl MockSystemBackend {
             upgraded_k3s_version: guard.upgraded_k3s_version.clone(),
             upgraded_k3s_install_url: guard.upgraded_k3s_install_url.clone(),
             reboot_required: guard.reboot_required,
+            fail_wg: guard.fail_wg,
         }
     }
 }
@@ -916,7 +960,11 @@ impl SystemBackend for MockSystemBackend {
         _private_key_path: &Path,
         cfg: &WgInterfaceConfig,
     ) -> Result<()> {
-        self.state.lock().expect("lock").wg_config = Some(cfg.clone());
+        let mut st = self.state.lock().expect("lock");
+        if st.fail_wg {
+            bail!("simulated WireGuard syncconf failure");
+        }
+        st.wg_config = Some(cfg.clone());
         Ok(())
     }
 

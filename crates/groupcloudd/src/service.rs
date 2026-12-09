@@ -828,15 +828,10 @@ impl GroupcloudService {
         let norm_key = validate_ssh_public_key(&req.ssh_public_key)
             .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
 
-        // Mark invite consumed BEFORE mutating member state so replay is impossible.
-        inv.status = Some(MemberInviteStatus {
-            consumed: true,
-            consumed_at: Some(now),
-            enrolled_device: Some(device_name.clone()),
-        });
-        self.store.update_invite_status(&inv).await?;
-
-        let member = if let Some(mut existing) = self.store.get_member(&inv.spec.member).await? {
+        // Validate member state and device-name uniqueness BEFORE consuming the invite
+        // so correctable errors (like duplicate hostname/device) never burn a valid invite.
+        let existing_member = self.store.get_member(&inv.spec.member).await?;
+        if let Some(ref existing) = existing_member {
             if existing.spec.revoked {
                 return Err(ServiceError::Forbidden(format!(
                     "member '{}' is revoked",
@@ -845,10 +840,22 @@ impl GroupcloudService {
             }
             if existing.spec.devices.iter().any(|d| d.name == device_name) {
                 return Err(ServiceError::BadRequest(format!(
-                    "device '{device_name}' already exists for member '{}'",
+                    "device '{device_name}' already exists for member '{}' (retry with --device <new-name>)",
                     inv.spec.member
                 )));
             }
+        }
+
+        // Mark invite consumed immediately before mutating member state (serialized under
+        // enroll_lock and protected by optimistic concurrency in update_invite_status).
+        inv.status = Some(MemberInviteStatus {
+            consumed: true,
+            consumed_at: Some(now),
+            enrolled_device: Some(device_name.clone()),
+        });
+        self.store.update_invite_status(&inv).await?;
+
+        let member = if let Some(mut existing) = existing_member {
             existing.spec.devices.push(DeviceKey {
                 name: device_name.clone(),
                 ssh_public_key: norm_key.clone(),
@@ -1533,6 +1540,14 @@ impl GroupcloudService {
         } else {
             token.spec.wg_ip.clone()
         };
+        // Re-check WireGuard IP uniqueness at enroll time (defense-in-depth across multi-CP IPAM).
+        if self.store.list_nodes().await?.iter().any(|n| {
+            !n.spec.retired && n.spec.node_name != raw_node_name && n.spec.tailnet_ip == wg_ip
+        }) {
+            return Err(ServiceError::BadRequest(format!(
+                "WireGuard IP '{wg_ip}' is already assigned to another active node; mint a fresh join bundle"
+            )));
+        }
         let wg_public_key = match req.wg_public_key.as_deref() {
             Some(k) if !k.trim().is_empty() => {
                 validate_wg_public_key(k).map_err(|e| ServiceError::BadRequest(e.to_string()))?

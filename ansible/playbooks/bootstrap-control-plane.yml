@@ -70,13 +70,14 @@
         content: "net.ipv4.ip_forward = 1\n"
       notify: Apply IPv4 forwarding sysctl
 
-    - name: Render full-mesh WireGuard wg0 configuration across all control planes
+    - name: Render initial full-mesh WireGuard wg0 configuration across all control planes
       ansible.builtin.template:
         src: ../roles/control_plane/templates/wg0-cp.conf.j2
         dest: /etc/wireguard/wg0.conf
         owner: root
         group: root
         mode: "0600"
+        force: false
       no_log: true
       notify: Restart preplay WireGuard
 

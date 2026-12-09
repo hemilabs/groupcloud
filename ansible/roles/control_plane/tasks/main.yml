@@ -85,13 +85,14 @@
     control_plane_wg_public_key: "{{ control_plane_wg_keys_raw.results[1].content | b64decode | trim }}"
   no_log: true
 
-- name: Render kernel WireGuard wg0 configuration for control-plane mesh
+- name: Render initial kernel WireGuard wg0 configuration (bootstrap only; agent owns live peers)
   ansible.builtin.template:
     src: wg0-cp.conf.j2
     dest: /etc/wireguard/wg0.conf
     owner: root
     group: root
     mode: "0600"
+    force: false
   no_log: true
   notify: Restart wg0
 

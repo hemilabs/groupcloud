@@ -81,6 +81,9 @@ enum Command {
         /// Do not add an `Include` line to `~/.ssh/config`.
         #[arg(long, default_value_t = false)]
         no_ssh_config: bool,
+        /// Overwrite an existing local device private key (`id_ed25519`) if present.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Configure local CLI connection to the control-plane SSH gateway and write kubeconfig.
     Init {
@@ -743,11 +746,22 @@ async fn main() -> Result<()> {
             device,
             ssh_args,
             no_ssh_config,
+            force,
         } => {
             let payload = decode_invite(invite).context("decoding invite string")?;
             let dev_name = device.clone().unwrap_or_else(default_device_name);
             validate_device_name(&dev_name)
                 .map_err(|e| anyhow::anyhow!("invalid --device name: {e}"))?;
+
+            let cfg_dir = config_dir_for(&cfg_path);
+            let device_key_path = cfg_dir.join("id_ed25519");
+            let device_pub_path = cfg_dir.join("id_ed25519.pub");
+            if device_key_path.exists() && !*force {
+                bail!(
+                    "refusing to overwrite existing device private key at {} (pass --force to replace it)",
+                    device_key_path.display()
+                );
+            }
 
             // Generate a dedicated permanent Ed25519 device keypair in memory first;
             // only persist it after enrollment succeeds so a failed/expired invite never
@@ -767,10 +781,7 @@ async fn main() -> Result<()> {
             )
             .await?;
 
-            let cfg_dir = config_dir_for(&cfg_path);
             std::fs::create_dir_all(&cfg_dir)?;
-            let device_key_path = cfg_dir.join("id_ed25519");
-            let device_pub_path = cfg_dir.join("id_ed25519.pub");
             write_secret_file_atomic(&device_key_path, device_kp.private_pem.as_bytes())?;
             write_secret_file_atomic(
                 &device_pub_path,
