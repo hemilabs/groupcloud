@@ -418,9 +418,16 @@ fn wireguard_reconcile_cp_relay_failover_and_member_seen_reporting() {
         .allowed_ips
         .contains(&"10.200.1.11/32".to_string()));
 
-    // CP-1 goes silent (handshake > 45s old) while CP-2 is fresh -> offline watchdog fails over!
+    // Normal 120s WireGuard rekey window (< 210s threshold) MUST NOT cause flapping!
+    let mut hs_rekey = BTreeMap::new();
+    hs_rekey.insert(cp1_k.clone(), now.timestamp() - 125);
+    hs_rekey.insert(cp2_k.clone(), now.timestamp() - 3);
+    backend.set_wg_handshakes(hs_rekey);
+    assert_eq!(rec.reconcile_wg_relay_failover(now).expect("no flap"), None);
+
+    // CP-1 goes silent (handshake > 210s old) while CP-2 is fresh -> offline watchdog fails over!
     let mut hs_fail = BTreeMap::new();
-    hs_fail.insert(cp1_k.clone(), now.timestamp() - 120);
+    hs_fail.insert(cp1_k.clone(), now.timestamp() - 240);
     hs_fail.insert(cp2_k.clone(), now.timestamp() - 3);
     backend.set_wg_handshakes(hs_fail);
 
@@ -428,6 +435,17 @@ fn wireguard_reconcile_cp_relay_failover_and_member_seen_reporting() {
         .reconcile_wg_relay_failover(now)
         .expect("failover watchdog");
     assert_eq!(switched.as_deref(), Some(cp2_k.as_str()));
+
+    // Once on CP-2, stay sticky on CP-2 even if CP-1 comes back fresh (prevents flap storms).
+    let mut hs_both_fresh = BTreeMap::new();
+    hs_both_fresh.insert(cp1_k.clone(), now.timestamp() - 2);
+    hs_both_fresh.insert(cp2_k.clone(), now.timestamp() - 10);
+    backend.set_wg_handshakes(hs_both_fresh);
+    assert_eq!(
+        rec.reconcile_wg_relay_failover(now).expect("sticky on cp2"),
+        None
+    );
+
     let snap2 = backend.snapshot().wg_config.expect("wg failed over");
     assert!(!snap2
         .peers
@@ -487,4 +505,72 @@ fn wireguard_reconcile_cp_relay_failover_and_member_seen_reporting() {
         .reconcile_from_server(&cp_resp, now)
         .expect("cp sync");
     assert_eq!(cp_rec.seen_member_wg_keys(now), vec![member_k]);
+}
+
+#[test]
+fn offline_expiry_downgrades_sudoers_when_privileged_lease_expires_before_unprivileged_lease() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockSystemBackend::default());
+    let mut rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "10.200.1.50".to_string(),
+        tmp.path().join("leases.json"),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    let now = Utc::now();
+    let resp = AgentSyncResponse {
+        server_time: now,
+        role: NodeRole::Worker,
+        tailnet_ip: "10.200.1.50".to_string(),
+        public_ssh_enabled: true,
+        desired_leases: vec![
+            AgentLeaseSpec {
+                lease_name: "lease-alice-admin".to_string(),
+                username: "alice".to_string(),
+                uid: 10_000,
+                privileged: true,
+                ssh_public_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey".to_string()],
+                expires_at: now + Duration::hours(1),
+            },
+            AgentLeaseSpec {
+                lease_name: "lease-alice-dev".to_string(),
+                username: "alice".to_string(),
+                uid: 10_000,
+                privileged: false,
+                ssh_public_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey".to_string()],
+                expires_at: now + Duration::hours(24),
+            },
+        ],
+        admin_ssh_keys: vec![],
+        wg_config: None,
+        target_agent_version: None,
+        target_agent_url: None,
+        target_agent_sha256: None,
+        target_k3s_version: None,
+    };
+    rec.reconcile_from_server(&resp, now).expect("reconcile");
+    assert!(
+        backend
+            .snapshot()
+            .users
+            .get("alice")
+            .expect("alice")
+            .privileged
+    );
+
+    // Offline 2 hours later: privileged lease expired, unprivileged lease still active.
+    // Alice stays on the box, but sudoers (privileged=true) MUST be stripped offline!
+    let expired = rec
+        .enforce_offline_expiry(now + Duration::hours(2))
+        .expect("offline expiry");
+    assert_eq!(expired, vec!["lease-alice-admin".to_string()]);
+    let snap = backend.snapshot();
+    assert!(snap.users.contains_key("alice"));
+    assert!(
+        !snap.users.get("alice").expect("alice").privileged,
+        "sudoers privilege must be removed offline when privileged lease expires"
+    );
 }

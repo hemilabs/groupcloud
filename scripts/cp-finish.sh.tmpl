@@ -190,6 +190,7 @@ PrivateKey = ${WG_PRIVATE_KEY}
 Address = ${WG_IP}/16
 ListenPort = ${WG_PORT}
 MTU = 1380
+PostUp = ip route replace ${MEMBER_WG_SUBNET} dev %i
 EOF
   chmod 0600 /etc/wireguard/wg0.conf
   wg-quick down wg0 2>/dev/null || true
@@ -444,6 +445,7 @@ fi
 log "Applying final control-plane lockdown (hardened key-only SSH, nftables drop-all, lock vendor accounts)"
 WG_PORT="$(jq -r '.wg_port // 51820' "${CFG_FILE}")"
 NODE_API_PORT="$(jq -r '.node_api_port // 8443' "${CFG_FILE}")"
+CP_SSH_PORT="$(jq -r '.cp_ssh_port // 22' "${CFG_FILE}")"
 NODE_WG_SUBNET="$(cfg_str '.node_wg_subnet')"
 MEMBER_WG_SUBNET="$(cfg_str '.member_wg_subnet')"
 NODE_WG_SUBNET="${NODE_WG_SUBNET:-10.200.0.0/16}"
@@ -492,8 +494,9 @@ table inet groupcloud_filter {
     ip protocol icmp accept
     ip6 nexthdr icmpv6 accept
 
-    # Block optional member WireGuard peers from internal CP daemon/etcd ports.
-    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} tcp dport { ${NODE_API_PORT}, 2379, 2380 } drop
+    # Block optional member WireGuard peers from internal k3s, daemon, etcd, kubelet, and VXLAN ports.
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} tcp dport { 6443, ${NODE_API_PORT}, 2379, 2380, 10250 } drop
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} udp dport 8472 drop
 
     # Cluster WireGuard mesh and k3s CNI overlay traffic.
     iifname "wg0" accept
@@ -511,6 +514,13 @@ EOF
 
     # Rate-limited key-only OpenSSH gateway + gc-admin recovery.
     tcp dport 22 ct state new limit rate 15/minute burst 30 packets accept
+EOF
+  if [[ "${CP_SSH_PORT}" != "22" ]]; then
+    cat <<EOF
+    tcp dport ${CP_SSH_PORT} ct state new limit rate 15/minute burst 30 packets accept
+EOF
+  fi
+  cat <<EOF
   }
 
   chain output {
@@ -525,8 +535,11 @@ EOF
     type filter hook forward priority 10; policy accept;
 
     ct state established,related accept
-    # Allow optional member WireGuard peers to reach cluster nodes; block reverse initiation.
+    # Allow optional member WireGuard peers ONLY to cluster node IPs (block metadata/pods/egress/reverse).
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} ip daddr ${NODE_WG_SUBNET} tcp dport { 6443, ${NODE_API_PORT}, 2379, 2380, 10250 } drop
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} ip daddr ${NODE_WG_SUBNET} udp dport 8472 drop
     iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} ip daddr ${NODE_WG_SUBNET} accept
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} drop
     ip daddr ${MEMBER_WG_SUBNET} drop
   }
 }

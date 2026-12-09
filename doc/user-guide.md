@@ -274,7 +274,9 @@ gcl wg revoke <device-name>
 
 Member WireGuard peers receive an address in `10.201.0.0/16`. Cluster nodes
 and pods are prevented by `nftables` from opening connections back to your
-laptop.
+laptop. If you use `--direct`, re-run `gcl wg config --direct` after new
+public datacenter workers join the cluster so your local WireGuard config
+adds direct peer entries for them.
 
 ## Contributing and retiring nodes
 

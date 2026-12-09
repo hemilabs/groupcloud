@@ -12,8 +12,9 @@ table inet groupcloud_filter {
     ip protocol icmp accept
     ip6 nexthdr icmpv6 accept
 
-    # Block optional member WireGuard peers from internal CP daemon/etcd ports.
-    iifname "wg0" ip saddr {{ control_plane_member_wg_subnet }} tcp dport { {{ control_plane_node_api_port }}, 2379, 2380 } drop
+    # Block optional member WireGuard peers from internal k3s, daemon, etcd, kubelet, and VXLAN ports.
+    iifname "wg0" ip saddr {{ control_plane_member_wg_subnet }} tcp dport { 6443, {{ control_plane_node_api_port }}, 2379, 2380, 10250 } drop
+    iifname "wg0" ip saddr {{ control_plane_member_wg_subnet }} udp dport 8472 drop
 
     # Cluster WireGuard mesh and k3s CNI overlay traffic.
     iifname "wg0" accept
@@ -43,8 +44,11 @@ table inet groupcloud_filter {
     type filter hook forward priority 10; policy accept;
 
     ct state established,related accept
-    # Permit optional member WireGuard peers to reach cluster nodes; block reverse initiation.
+    # Permit optional member WireGuard peers ONLY to cluster nodes (block metadata/pods/egress/reverse).
+    iifname "wg0" ip saddr {{ control_plane_member_wg_subnet }} ip daddr {{ control_plane_node_wg_subnet }} tcp dport { 6443, {{ control_plane_node_api_port }}, 2379, 2380, 10250 } drop
+    iifname "wg0" ip saddr {{ control_plane_member_wg_subnet }} ip daddr {{ control_plane_node_wg_subnet }} udp dport 8472 drop
     iifname "wg0" ip saddr {{ control_plane_member_wg_subnet }} ip daddr {{ control_plane_node_wg_subnet }} accept
+    iifname "wg0" ip saddr {{ control_plane_member_wg_subnet }} drop
     ip daddr {{ control_plane_member_wg_subnet }} drop
   }
 }

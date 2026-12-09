@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# groupcloud node cloud-init / manual bootstrap script (100% native WireGuard).
-# Single-use, short-lived snippet bound to owner=__OWNER__ role=__ROLE__ site=__SITE__.
+# groupcloud node join script (100% native WireGuard): owner=__OWNER__ role=__ROLE__ site=__SITE__
 set -euo pipefail
 
 ROLE='__ROLE__'
@@ -23,47 +22,34 @@ cleanup() {
   rm -f /var/lib/cloud/instance/user-data.txt /var/lib/cloud/instance/user-data.txt.i 2>/dev/null || true
 }
 trap cleanup EXIT
+log() { printf '[groupcloud-join] %s\n' "$*" >&2; }
 
-log() {
-  printf '[groupcloud-join] %s\n' "$*" >&2
-}
-
-if [[ "$(id -u)" -ne 0 ]]; then
-  log "ERROR: must run as root"
-  exit 1
-fi
-
+[[ "$(id -u)" -eq 0 ]] || { log "ERROR: must run as root"; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
 
-log "Step 1/8: Hardening host and removing vendor/contributor SSH credentials"
+log "Step 1/8: Hardening host and removing vendor SSH keys"
 rm -f /root/.ssh/authorized_keys /root/.ssh/authorized_keys2
-for d in /home/*; do
-  [[ -d "${d}" ]] || continue
-  rm -f "${d}/.ssh/authorized_keys" "${d}/.ssh/authorized_keys2"
-done
-for vendor_user in ubuntu debian admin cloud-user ec2-user; do
-  if id "${vendor_user}" >/dev/null 2>&1; then
-    passwd -l "${vendor_user}" >/dev/null 2>&1 || true
-    usermod -s /usr/sbin/nologin "${vendor_user}" >/dev/null 2>&1 || true
+for d in /home/*; do [[ -d "${d}" ]] && rm -f "${d}/.ssh/authorized_keys" "${d}/.ssh/authorized_keys2"; done
+for u in ubuntu debian admin cloud-user ec2-user; do
+  if id "${u}" >/dev/null 2>&1; then
+    passwd -l "${u}" >/dev/null 2>&1 || true
+    usermod -s /usr/sbin/nologin "${u}" >/dev/null 2>&1 || true
   fi
 done
 
 if [[ "${ROLE}" == "worker" ]]; then
-  log "Step 2/8: Disabling SSH on worker (workers listen on no SSH port by default)"
-  systemctl stop ssh.socket 2>/dev/null || true
-  systemctl disable ssh.socket 2>/dev/null || true
-  systemctl stop ssh.service 2>/dev/null || true
-  systemctl disable ssh.service 2>/dev/null || true
+  log "Step 2/8: Disabling SSH on worker"
+  systemctl stop ssh.socket ssh.service 2>/dev/null || true
+  systemctl disable ssh.socket ssh.service 2>/dev/null || true
   pkill -x sshd 2>/dev/null || true
 else
-  log "Step 2/8: Preparing control-plane SSH accounts"
+  log "Step 2/8: Preparing control-plane SSH"
 fi
 
-log "Step 3/8: Installing base packages, WireGuard, and unattended security upgrades"
+log "Step 3/8: Installing base packages and unattended-upgrades"
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   ca-certificates curl jq nftables openssh-server sudo unattended-upgrades apt-listchanges wireguard-tools >/dev/null
-
 cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -71,19 +57,12 @@ APT::Periodic::AutocleanInterval "7";
 EOF
 systemctl enable --now unattended-upgrades 2>/dev/null || true
 
-# Ensure SSH host keys exist so we can report the Ed25519 host public key on enrollment.
-if [[ ! -f /etc/ssh/ssh_host_ed25519_key.pub ]]; then
-  ssh-keygen -A >/dev/null 2>&1 || true
-fi
+[[ -f /etc/ssh/ssh_host_ed25519_key.pub ]] || ssh-keygen -A >/dev/null 2>&1 || true
 SSH_HOST_PUBKEY=""
-if [[ -f /etc/ssh/ssh_host_ed25519_key.pub ]]; then
-  SSH_HOST_PUBKEY="$(awk '{print $1 " " $2}' /etc/ssh/ssh_host_ed25519_key.pub | head -n1)"
-fi
+[[ -f /etc/ssh/ssh_host_ed25519_key.pub ]] && SSH_HOST_PUBKEY="$(awk '{print $1 " " $2}' /etc/ssh/ssh_host_ed25519_key.pub | head -n1)"
 
-log "Step 4/8: Configuring nftables firewall (WireGuard mesh + unidirectional member isolation)"
-cat >/etc/sysctl.d/99-groupcloud-wg.conf <<'EOF'
-net.ipv4.ip_forward = 1
-EOF
+log "Step 4/8: Configuring nftables firewall"
+printf 'net.ipv4.ip_forward = 1\n' >/etc/sysctl.d/99-groupcloud-wg.conf
 sysctl -p /etc/sysctl.d/99-groupcloud-wg.conf >/dev/null 2>&1 || true
 
 {
@@ -91,62 +70,41 @@ sysctl -p /etc/sysctl.d/99-groupcloud-wg.conf >/dev/null 2>&1 || true
 #!/usr/sbin/nft -f
 table inet groupcloud_filter
 delete table inet groupcloud_filter
-
 table inet groupcloud_filter {
-  chain lease_ssh {
-    # Dynamically populated by groupcloud-agent ONLY while active public leases exist.
-  }
-
+  chain lease_ssh {}
   chain input {
     type filter hook input priority 10; policy drop;
-
     iifname "lo" accept
     ct state established,related accept
     ip protocol icmp accept
     ip6 nexthdr icmpv6 accept
-
-    # Block optional member WireGuard peers from internal CP daemon/etcd ports.
-    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} tcp dport { 8443, 2379, 2380 } drop
-
-    # Permit cluster WireGuard mesh and k3s CNI overlay traffic.
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} tcp dport { 6443, 8443, 2379, 2380, 10250 } drop
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} udp dport 8472 drop
     iifname "wg0" accept
     iifname "cni0" accept
     iifname "flannel.1" accept
     iifname "flannel-wg" accept
-
-    # Permit WireGuard UDP peer handshakes.
     udp dport ${WG_PORT} accept
 EOF
   if [[ "${ROLE}" == "control-plane" ]]; then
-    cat <<'EOF'
-
-    # Rate-limited key-only OpenSSH gateway + gc-admin recovery on control-plane nodes.
-    tcp dport 22 ct state new limit rate 15/minute burst 30 packets accept
-EOF
+    printf '    tcp dport 22 ct state new limit rate 15/minute burst 30 packets accept\n'
   else
-    cat <<'EOF'
-
-    # Worker SSH is closed by default; lease_ssh is populated only during active public leases.
-    jump lease_ssh
-EOF
+    printf '    jump lease_ssh\n'
   fi
   cat <<EOF
   }
-
   chain output {
     type filter hook output priority 10; policy accept;
-
     ct state established,related accept
-    # Enforce unidirectional member WireGuard invariant: nodes/pods cannot initiate to members.
     ip daddr ${MEMBER_WG_SUBNET} drop
   }
-
   chain forward {
     type filter hook forward priority 10; policy accept;
-
     ct state established,related accept
-    # Permit member WireGuard peers to reach cluster nodes; block reverse initiation.
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} ip daddr ${NODE_WG_SUBNET} tcp dport { 6443, 8443, 2379, 2380, 10250 } drop
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} ip daddr ${NODE_WG_SUBNET} udp dport 8472 drop
     iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} ip daddr ${NODE_WG_SUBNET} accept
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} drop
     ip daddr ${MEMBER_WG_SUBNET} drop
   }
 }
@@ -155,12 +113,11 @@ EOF
 nft -f /etc/nftables.conf
 systemctl enable nftables 2>/dev/null || true
 
-log "Step 5/8: Bringing up WireGuard mesh interface wg0 (${WG_IP})"
+log "Step 5/8: Bringing up WireGuard wg0 (${WG_IP})"
 mkdir -p /etc/wireguard
 chmod 0700 /etc/wireguard
 printf '%s\n' "${WG_PRIVATE_KEY}" >/etc/wireguard/wg0.key
 chmod 0600 /etc/wireguard/wg0.key
-
 {
   cat <<EOF
 [Interface]
@@ -168,87 +125,51 @@ PrivateKey = ${WG_PRIVATE_KEY}
 Address = ${WG_IP}/16
 ListenPort = ${WG_PORT}
 MTU = 1380
+PostUp = ip route replace ${MEMBER_WG_SUBNET} dev %i
 
 EOF
   printf '%s' "${CP_PEERS_B64}" | base64 -d
 } >/etc/wireguard/wg0.conf
 chmod 0600 /etc/wireguard/wg0.conf
-
 wg-quick down wg0 2>/dev/null || true
 wg-quick up wg0
 systemctl enable wg-quick@wg0 2>/dev/null || true
-
 WG_PUBKEY="$(wg pubkey </etc/wireguard/wg0.key)"
 
-# Detect primary interface IPv4 address for public-IP datacenter nodes.
-# Route-probe the first CP WireGuard endpoint first so both public internet
-# and private/LAN test networks select the reachable interface IP.
 DETECTED_IP=""
 if [[ "${SITE}" != "home" ]]; then
   FIRST_CP_IP="$(printf '%s' "${CP_PEERS_B64}" | base64 -d | awk -F'[=:]' '/^Endpoint[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print $2; exit}' || true)"
-  if [[ -n "${FIRST_CP_IP}" ]]; then
-    DETECTED_IP="$(ip -4 route get "${FIRST_CP_IP}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
-  fi
-  if [[ -z "${DETECTED_IP}" ]]; then
-    DETECTED_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
-  fi
+  [[ -n "${FIRST_CP_IP}" ]] && DETECTED_IP="$(ip -4 route get "${FIRST_CP_IP}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  [[ -z "${DETECTED_IP}" ]] && DETECTED_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
 fi
-BEHIND_NAT="true"
-PUBLIC_IP=""
-WG_ENDPOINT=""
+BEHIND_NAT="true"; PUBLIC_IP=""; WG_ENDPOINT=""
 if [[ "${SITE}" != "home" && -n "${DETECTED_IP}" ]]; then
-  BEHIND_NAT="false"
-  PUBLIC_IP="${DETECTED_IP}"
-  WG_ENDPOINT="${DETECTED_IP}:${WG_PORT}"
+  BEHIND_NAT="false"; PUBLIC_IP="${DETECTED_IP}"; WG_ENDPOINT="${DETECTED_IP}:${WG_PORT}"
 fi
 
-log "Step 6/8: Redeeming single-use JoinToken over WireGuard (${WG_IP})"
-RAW_ARCH="$(uname -m)"
-case "${RAW_ARCH}" in
+log "Step 6/8: Redeeming JoinToken over WireGuard (${WG_IP})"
+case "$(uname -m)" in
   x86_64|amd64) ARCH="x86_64" ;;
   aarch64|arm64) ARCH="aarch64" ;;
-  *) log "ERROR: unsupported architecture ${RAW_ARCH}"; exit 1 ;;
+  *) log "ERROR: unsupported arch $(uname -m)"; exit 1 ;;
 esac
-
 HOSTNAME_VAL="${NODE_NAME_HINT:-$(hostname -s)}"
 ENROLL_PAYLOAD="$(jq -nc \
-  --arg join_token "${JOIN_TOKEN}" \
-  --arg hostname "${HOSTNAME_VAL}" \
-  --arg arch "${ARCH}" \
-  --arg tailnet_ip "${WG_IP}" \
-  --arg wg_public_key "${WG_PUBKEY}" \
-  --arg public_ip "${PUBLIC_IP}" \
-  --arg wg_endpoint "${WG_ENDPOINT}" \
-  --arg ssh_host_pubkey "${SSH_HOST_PUBKEY}" \
+  --arg join_token "${JOIN_TOKEN}" --arg hostname "${HOSTNAME_VAL}" --arg arch "${ARCH}" \
+  --arg tailnet_ip "${WG_IP}" --arg wg_public_key "${WG_PUBKEY}" --arg public_ip "${PUBLIC_IP}" \
+  --arg wg_endpoint "${WG_ENDPOINT}" --arg ssh_host_pubkey "${SSH_HOST_PUBKEY}" \
   --argjson behind_nat "${BEHIND_NAT}" \
-  '{
-    join_token: $join_token,
-    hostname: $hostname,
-    arch: $arch,
-    tailnet_ip: $tailnet_ip,
-    wg_public_key: $wg_public_key,
-    public_ip: (if $public_ip == "" then null else $public_ip end),
-    wg_endpoint: (if $wg_endpoint == "" then null else $wg_endpoint end),
-    ssh_host_pubkey: (if $ssh_host_pubkey == "" then null else $ssh_host_pubkey end),
-    behind_nat: $behind_nat
-  }')"
+  '{join_token:$join_token,hostname:$hostname,arch:$arch,tailnet_ip:$tailnet_ip,wg_public_key:$wg_public_key,public_ip:(if $public_ip=="" then null else $public_ip end),wg_endpoint:(if $wg_endpoint=="" then null else $wg_endpoint end),ssh_host_pubkey:(if $ssh_host_pubkey=="" then null else $ssh_host_pubkey end),behind_nat:$behind_nat}')"
 
 ENROLL_RESP="${TMPDIR_GC}/enroll.json"
 ENROLLED_OK="false"
 for _ in $(seq 1 30); do
-  if curl -fsSL --connect-timeout 5 -X POST "${ENROLL_URL%/}/enroll" \
-    -H 'Content-Type: application/json' \
-    -d "${ENROLL_PAYLOAD}" \
-    -o "${ENROLL_RESP}"; then
-    ENROLLED_OK="true"
-    break
+  if curl -fsSL --connect-timeout 5 -X POST "${ENROLL_URL%/}/enroll" -H 'Content-Type: application/json' -d "${ENROLL_PAYLOAD}" -o "${ENROLL_RESP}"; then
+    ENROLLED_OK="true"; break
   fi
   sleep 2
 done
-if [[ "${ENROLLED_OK}" != "true" ]]; then
-  log "ERROR: failed to redeem JoinToken over WireGuard at ${ENROLL_URL%/}/enroll"
-  exit 1
-fi
+[[ "${ENROLLED_OK}" == "true" ]] || { log "ERROR: failed to redeem JoinToken at ${ENROLL_URL%/}/enroll"; exit 1; }
 
 NODE_NAME="$(jq -r '.node_name' "${ENROLL_RESP}")"
 K3S_URL="$(jq -r '.k3s_url' "${ENROLL_RESP}")"
@@ -256,35 +177,19 @@ K3S_TOKEN="$(jq -r '.k3s_token' "${ENROLL_RESP}")"
 AGENT_TOKEN="$(jq -r '.agent_token' "${ENROLL_RESP}")"
 AGENT_BIN_URL="$(jq -r '.agent_binary_url' "${ENROLL_RESP}")"
 AGENT_BIN_SHA256="$(jq -r '.agent_binary_sha256' "${ENROLL_RESP}")"
-
 hostnamectl set-hostname "${NODE_NAME}" 2>/dev/null || hostname "${NODE_NAME}" || true
 
-log "Step 7/8: Installing verified groupcloud-agent systemd service"
+log "Step 7/8: Installing verified groupcloud-agent"
 curl -fsSL "${AGENT_BIN_URL}" -o "${TMPDIR_GC}/groupcloud-agent"
 ACTUAL_SHA256="$(sha256sum "${TMPDIR_GC}/groupcloud-agent" | awk '{print $1}')"
-if [[ "${ACTUAL_SHA256}" != "${AGENT_BIN_SHA256}" ]]; then
-  log "ERROR: groupcloud-agent SHA-256 mismatch (expected ${AGENT_BIN_SHA256}, got ${ACTUAL_SHA256})"
-  exit 1
-fi
+[[ "${ACTUAL_SHA256}" == "${AGENT_BIN_SHA256}" ]] || { log "ERROR: groupcloud-agent SHA-256 mismatch"; exit 1; }
 install -m 0755 "${TMPDIR_GC}/groupcloud-agent" /usr/local/bin/groupcloud-agent
 
-mkdir -p /etc/groupcloud /var/lib/groupcloud /var/lib/groupcloud/scratch
+mkdir -p /etc/groupcloud /var/lib/groupcloud/scratch
 chmod 0700 /etc/groupcloud
-jq -nc \
-  --arg node_name "${NODE_NAME}" \
-  --arg role "${ROLE}" \
-  --arg control_plane_url "${ENROLL_URL%/}" \
-  --arg agent_token "${AGENT_TOKEN}" \
-  --arg tailnet_ip "${WG_IP}" \
-  '{
-    node_name: $node_name,
-    role: $role,
-    control_plane_url: $control_plane_url,
-    agent_token: $agent_token,
-    tailnet_ip: $tailnet_ip,
-    wg_interface: "wg0",
-    wg_private_key_path: "/etc/wireguard/wg0.key"
-  }' \
+jq -nc --arg node_name "${NODE_NAME}" --arg role "${ROLE}" --arg control_plane_url "${ENROLL_URL%/}" \
+  --arg agent_token "${AGENT_TOKEN}" --arg tailnet_ip "${WG_IP}" \
+  '{node_name:$node_name,role:$role,control_plane_url:$control_plane_url,agent_token:$agent_token,tailnet_ip:$tailnet_ip,wg_interface:"wg0",wg_private_key_path:"/etc/wireguard/wg0.key"}' \
   >/etc/groupcloud/agent.json
 chmod 0600 /etc/groupcloud/agent.json
 
@@ -293,37 +198,33 @@ cat >/etc/systemd/system/groupcloud-agent.service <<'EOF'
 Description=groupcloud per-node WireGuard, lease, and upgrade agent
 After=network-online.target wg-quick@wg0.service
 Wants=network-online.target wg-quick@wg0.service
-
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/groupcloud-agent --config /etc/groupcloud/agent.json
 Restart=always
 RestartSec=5
 NoNewPrivileges=no
-
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable --now groupcloud-agent.service
-
-# Extension hook for Phase 2 storage pool (Garage + local scratch disk prep).
-if [[ -x /usr/local/lib/groupcloud/prepare-disks.sh ]]; then
-  /usr/local/lib/groupcloud/prepare-disks.sh
-fi
+[[ -x /usr/local/lib/groupcloud/prepare-disks.sh ]] && /usr/local/lib/groupcloud/prepare-disks.sh
 
 if [[ "${ROLE}" == "control-plane" ]]; then
-  log "Step 8/8: Installing k3s server (joining HA etcd quorum over wg0) and groupcloudd"
+  log "Step 8/8: Installing k3s server (HA etcd over wg0), groupcloudd, and hardened CP sshd"
+  mkdir -p /var/lib/groupcloudd/binaries /etc/ssh/groupcloud_keys /etc/ssh/sshd_config.d /run/sshd
+  chmod 0755 /run/sshd
+  install -m 0755 "${TMPDIR_GC}/groupcloud-agent" "/var/lib/groupcloudd/binaries/groupcloud-agent-${ARCH}"
+
   DAEMON_BIN_URL="$(jq -r '.daemon_binary_url // empty' "${ENROLL_RESP}")"
   DAEMON_BIN_SHA256="$(jq -r '.daemon_binary_sha256 // empty' "${ENROLL_RESP}")"
   if [[ -n "${DAEMON_BIN_URL}" && -n "${DAEMON_BIN_SHA256}" ]]; then
     curl -fsSL "${DAEMON_BIN_URL}" -o "${TMPDIR_GC}/groupcloudd"
     D_SHA="$(sha256sum "${TMPDIR_GC}/groupcloudd" | awk '{print $1}')"
-    if [[ "${D_SHA}" != "${DAEMON_BIN_SHA256}" ]]; then
-      log "ERROR: groupcloudd SHA-256 mismatch (expected ${DAEMON_BIN_SHA256}, got ${D_SHA})"
-      exit 1
-    fi
+    [[ "${D_SHA}" == "${DAEMON_BIN_SHA256}" ]] || { log "ERROR: groupcloudd SHA-256 mismatch"; exit 1; }
     install -m 0755 "${TMPDIR_GC}/groupcloudd" /usr/local/bin/groupcloudd
+    install -m 0755 "${TMPDIR_GC}/groupcloudd" "/var/lib/groupcloudd/binaries/groupcloudd-${ARCH}"
   fi
 
   mkdir -p /etc/rancher/k3s
@@ -339,28 +240,107 @@ flannel-iface: "wg0"
 write-kubeconfig-mode: "0600"
 EOF
   chmod 0600 /etc/rancher/k3s/config.yaml
-  if ! command -v k3s >/dev/null 2>&1; then
-    curl -fsSL "${K3S_INSTALL_URL}" | INSTALL_K3S_EXEC="server" sh -
-  fi
+  command -v k3s >/dev/null 2>&1 || curl -fsSL "${K3S_INSTALL_URL}" | INSTALL_K3S_EXEC="server" sh -
   systemctl enable --now k3s.service
+  for _ in $(seq 1 120); do [[ -s /etc/rancher/k3s/k3s.yaml && -s /var/lib/rancher/k3s/server/node-token ]] && break; sleep 1; done
 
-  if ! id -u groupcloud >/dev/null 2>&1; then
-    useradd --system --home-dir / --no-create-home --shell /bin/sh groupcloud
-  fi
-  if ! id -u gc-admin >/dev/null 2>&1; then
-    useradd --create-home --shell /bin/bash gc-admin
-  fi
+  id -u groupcloud >/dev/null 2>&1 || useradd --system --home-dir / --no-create-home --shell /bin/sh groupcloud
+  id -u gc-admin >/dev/null 2>&1 || useradd --create-home --shell /bin/bash gc-admin
   printf 'gc-admin ALL=(ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/groupcloud-gc-admin
   chmod 0440 /etc/sudoers.d/groupcloud-gc-admin
   visudo -cf /etc/sudoers.d/groupcloud-gc-admin >/dev/null
+
+  CLUSTER_NAME="$(jq -r '.cluster_name // "groupcloud"' "${ENROLL_RESP}")"
+  CP_SSH_PORT="$(jq -r '.cp_ssh_port // 22' "${ENROLL_RESP}")"
+  STALE_DEVICE_DAYS="$(jq -r '.stale_device_days // 90' "${ENROLL_RESP}")"
+  printf '%s\n' "${WG_PUBKEY}" >/etc/wireguard/wg0.pub
+  chmod 0644 /etc/wireguard/wg0.pub
+  cat >/etc/groupcloud/groupcloudd.env <<EOF
+GROUPCLOUD_CLUSTER_NAME=${CLUSTER_NAME}
+GROUPCLOUD_NODE_LISTEN=${WG_IP}:8443
+GROUPCLOUD_GATEWAY_SOCKET=/run/groupcloudd/gateway.sock
+GROUPCLOUD_GATEWAY_SOCKET_MODE=0660
+GROUPCLOUD_BRIDGE_BIN=/usr/local/bin/groupcloudd
+GROUPCLOUD_ENROLL_URL=http://${WG_IP}:8443
+GROUPCLOUD_K3S_URL=https://${WG_IP}:6443
+GROUPCLOUD_K3S_TOKEN_FILE=/var/lib/rancher/k3s/server/node-token
+GROUPCLOUD_K3S_INSTALL_URL=${K3S_INSTALL_URL}
+KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+GROUPCLOUD_AGENT_BINARIES_DIR=/var/lib/groupcloudd/binaries
+GROUPCLOUD_NODE_WG_SUBNET=${NODE_WG_SUBNET}
+GROUPCLOUD_MEMBER_WG_SUBNET=${MEMBER_WG_SUBNET}
+GROUPCLOUD_WG_PORT=${WG_PORT}
+GROUPCLOUD_CP_SSH_PORT=${CP_SSH_PORT}
+GROUPCLOUD_CP_NODE_NAME=${NODE_NAME}
+GROUPCLOUD_CP_SITE=${SITE}
+GROUPCLOUD_CP_WG_IP=${WG_IP}
+GROUPCLOUD_CP_WG_PUBKEY_FILE=/etc/wireguard/wg0.pub
+GROUPCLOUD_CP_SSH_HOST_PUBKEY_FILE=/etc/ssh/ssh_host_ed25519_key.pub
+GROUPCLOUD_CP_AGENT_TOKEN=${AGENT_TOKEN}
+GROUPCLOUD_STALE_DEVICE_DAYS=${STALE_DEVICE_DAYS}
+EOF
+  [[ -n "${PUBLIC_IP}" ]] && printf 'GROUPCLOUD_CP_PUBLIC_IP=%s\n' "${PUBLIC_IP}" >>/etc/groupcloud/groupcloudd.env
+  chmod 0600 /etc/groupcloud/groupcloudd.env
+
+  cat >/etc/systemd/system/groupcloudd.service <<'EOF'
+[Unit]
+Description=groupcloud control-plane daemon
+After=network-online.target wg-quick@wg0.service k3s.service
+Wants=network-online.target wg-quick@wg0.service k3s.service
+[Service]
+Type=simple
+EnvironmentFile=/etc/groupcloud/groupcloudd.env
+RuntimeDirectory=groupcloudd
+RuntimeDirectoryMode=0750
+Group=groupcloud
+ExecStart=/usr/local/bin/groupcloudd serve
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now groupcloudd.service
+  for _ in $(seq 1 60); do [[ -S /run/groupcloudd/gateway.sock ]] && break; sleep 1; done
+
+  cat >/etc/ssh/sshd_config.d/10-groupcloud-cp.conf <<'EOF'
+ListenAddress 0.0.0.0
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+ChallengeResponseAuthentication no
+MaxAuthTries 3
+LoginGraceTime 20
+X11Forwarding no
+EOF
+  printf 'AllowUsers groupcloud gc-admin\n' >/etc/ssh/sshd_config.d/20-groupcloud-leases.conf
+  cat >/etc/ssh/sshd_config.d/95-groupcloud-cp-match.conf <<'EOF'
+Match User gc-admin
+    AuthorizedKeysFile /etc/ssh/groupcloud_admin_keys
+    AllowTcpForwarding yes
+    PermitTTY yes
+Match User groupcloud
+    AuthorizedKeysCommand /usr/local/bin/groupcloudd auth-keys --socket /run/groupcloudd/gateway.sock %u
+    AuthorizedKeysCommandUser groupcloud
+    AuthorizedKeysFile none
+    AllowTcpForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitUserRC no
+EOF
+  /usr/sbin/sshd -t
+  systemctl stop ssh.socket 2>/dev/null || true
+  systemctl disable ssh.socket 2>/dev/null || true
+  systemctl enable --now ssh.service 2>/dev/null || true
+  systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service 2>/dev/null || true
 else
-  log "Step 8/8: Installing and starting k3s-agent over WireGuard (wg0)"
+  log "Step 8/8: Installing k3s-agent over wg0"
   if ! command -v k3s >/dev/null 2>&1; then
     curl -fsSL "${K3S_INSTALL_URL}" | \
       INSTALL_K3S_EXEC="agent --node-name=${NODE_NAME} --node-ip=${WG_IP} --flannel-iface=wg0" \
-      K3S_URL="${K3S_URL}" \
-      K3S_TOKEN="${K3S_TOKEN}" \
-      sh -
+      K3S_URL="${K3S_URL}" K3S_TOKEN="${K3S_TOKEN}" sh -
   else
     mkdir -p /etc/rancher/k3s
     cat >/etc/rancher/k3s/config.yaml <<EOF
@@ -375,4 +355,4 @@ EOF
   fi
 fi
 
-log "Node ${NODE_NAME} (${ROLE}) joined groupcloud successfully at ${WG_IP}"
+log "Node ${NODE_NAME} (${ROLE}) joined groupcloud at ${WG_IP}"

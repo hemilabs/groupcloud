@@ -602,6 +602,7 @@ struct FinishConfigurePayload {
 #[derive(Debug, Serialize)]
 struct FinishLockdownPayload {
     wg_port: u16,
+    cp_ssh_port: u16,
     node_wg_subnet: String,
     member_wg_subnet: String,
     extra_ssh_listen_addresses: Vec<String>,
@@ -887,6 +888,7 @@ pub async fn run_cluster_finish(opts: &ClusterFinishOptions) -> Result<ClusterFi
     // Stage-2B lockdown: hardened key-only SSH, nftables drop-all, lock vendor accounts.
     let lockdown_payload = FinishLockdownPayload {
         wg_port,
+        cp_ssh_port: opts.gateway_port_override.unwrap_or(opts.ssh_port),
         node_wg_subnet,
         member_wg_subnet,
         extra_ssh_listen_addresses: opts.extra_ssh_listen.clone(),

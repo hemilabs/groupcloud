@@ -27,5 +27,5 @@ etcd-s3-insecure: true
 cluster-init: true
 {% else %}
 server: "https://{{ hostvars[groups['control_plane'][0]]['control_plane_effective_wg_ip'] }}:6443"
-token: "{{ hostvars[groups['control_plane'][0]]['control_plane_k3s_node_token'] }}"
+token: "{{ control_plane_k3s_node_token }}"
 {% endif %}

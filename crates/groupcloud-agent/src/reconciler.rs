@@ -14,7 +14,10 @@ use crate::os::SystemBackend;
 
 /// Handshake age threshold (seconds) after which a CP relay peer is considered stale and
 /// `groupcloud-agent` shifts `relay_cidrs` to the next healthy CP.
-pub const CP_RELAY_STALE_SECS: i64 = 45;
+///
+/// Set above `WireGuard`'s `REJECT_AFTER_TIME` (180s) so healthy peers undergoing normal
+/// 120s rekey cycles never trigger spurious failover flaps.
+pub const CP_RELAY_STALE_SECS: i64 = 210;
 /// Handshake recency window (seconds) for reporting active optional member `WireGuard` peers.
 pub const MEMBER_SEEN_WINDOW_SECS: i64 = 600;
 
@@ -59,6 +62,31 @@ pub fn normalize_k3s_version(raw: &str) -> &str {
     } else {
         trimmed.split_whitespace().next().unwrap_or(trimmed)
     }
+}
+
+/// Selects a healthy CP public key from `cfg.cp_relay_pubkeys` given observed `WireGuard`
+/// `latest-handshakes`. Keeps `current_active` sticky whenever its handshake is fresh
+/// (`<= CP_RELAY_STALE_SECS`) to prevent flapping on staggered rekey intervals.
+pub fn select_healthy_relay_cp_sticky(
+    cfg: &WgInterfaceConfig,
+    current_active: Option<&str>,
+    handshakes: &BTreeMap<String, i64>,
+    now_epoch: i64,
+) -> Option<String> {
+    if cfg.cp_relay_pubkeys.is_empty() {
+        return None;
+    }
+    // Keep current relay CP if it is still in the eligible list and has a fresh handshake.
+    if let Some(cur) = current_active {
+        if cfg.cp_relay_pubkeys.iter().any(|k| k == cur) {
+            if let Some(&ts) = handshakes.get(cur) {
+                if ts > 0 && now_epoch - ts <= CP_RELAY_STALE_SECS {
+                    return Some(cur.to_string());
+                }
+            }
+        }
+    }
+    select_healthy_relay_cp(cfg, handshakes, now_epoch)
 }
 
 /// Selects the freshest healthy CP public key from `cfg.cp_relay_pubkeys` given observed
@@ -204,21 +232,39 @@ impl LeaseReconciler {
             }
         }
 
-        let still_active_users: BTreeSet<String> = self
-            .cache
-            .active
-            .values()
-            .map(|l| l.username.clone())
-            .collect();
-        for (username, uid) in expired_users {
-            if !still_active_users.contains(&username) {
-                if let Err(e) = self.backend.remove_leased_user(&username, uid) {
-                    warn!(user = %username, error = %e, "failed removing expired leased user");
+        // Compute remaining active leases per user so that if a privileged lease expires while
+        // an unprivileged lease for the same user remains, sudoers is immediately stripped offline.
+        let mut remaining_by_user: BTreeMap<String, (u32, Vec<String>, bool)> = BTreeMap::new();
+        for lease in self.cache.active.values() {
+            let entry = remaining_by_user
+                .entry(lease.username.clone())
+                .or_insert_with(|| (lease.uid, lease.ssh_public_keys.clone(), lease.privileged));
+            entry.2 |= lease.privileged;
+            for k in &lease.ssh_public_keys {
+                if !entry.1.contains(k) {
+                    entry.1.push(k.clone());
                 }
             }
         }
 
-        let active_users: Vec<String> = still_active_users.into_iter().collect();
+        let mut seen_expired = BTreeSet::new();
+        for (username, uid) in expired_users {
+            if !seen_expired.insert(username.clone()) {
+                continue;
+            }
+            if let Some((rem_uid, rem_keys, rem_priv)) = remaining_by_user.get(&username) {
+                if let Err(e) = self
+                    .backend
+                    .ensure_leased_user(&username, *rem_uid, rem_keys, *rem_priv)
+                {
+                    warn!(user = %username, error = %e, "failed updating remaining lease privileges offline");
+                }
+            } else if let Err(e) = self.backend.remove_leased_user(&username, uid) {
+                warn!(user = %username, error = %e, "failed removing expired leased user");
+            }
+        }
+
+        let active_users: Vec<String> = remaining_by_user.keys().cloned().collect();
         self.backend.reconcile_sshd(
             self.role,
             &self.wg_ip,
@@ -240,7 +286,12 @@ impl LeaseReconciler {
             return Ok(None);
         }
         let handshakes = self.backend.wg_latest_handshakes(&self.wg_interface)?;
-        let chosen = select_healthy_relay_cp(base_cfg, &handshakes, now.timestamp());
+        let chosen = select_healthy_relay_cp_sticky(
+            base_cfg,
+            self.active_relay_cp.as_deref(),
+            &handshakes,
+            now.timestamp(),
+        );
         if chosen != self.active_relay_cp {
             let effective = apply_relay_failover(base_cfg, chosen.as_deref());
             self.backend.reconcile_wireguard(
@@ -278,7 +329,12 @@ impl LeaseReconciler {
                 .backend
                 .wg_latest_handshakes(&self.wg_interface)
                 .unwrap_or_default();
-            let chosen = select_healthy_relay_cp(desired_wg, &handshakes, now.timestamp());
+            let chosen = select_healthy_relay_cp_sticky(
+                desired_wg,
+                self.active_relay_cp.as_deref(),
+                &handshakes,
+                now.timestamp(),
+            );
             let effective = apply_relay_failover(desired_wg, chosen.as_deref());
             self.backend.reconcile_wireguard(
                 &self.wg_interface,

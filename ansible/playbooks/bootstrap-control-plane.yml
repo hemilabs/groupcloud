@@ -1,4 +1,100 @@
 ---
+- name: Prepare full-mesh control-plane WireGuard keys and interface across all CPs
+  hosts: control_plane
+  become: true
+  vars_files:
+    - ../versions.yml
+    - ../roles/control_plane/defaults/main.yml
+  tasks:
+    - name: Compute control-plane WireGuard IP address for mesh pre-play
+      ansible.builtin.set_fact:
+        control_plane_effective_wg_ip: >-
+          {{
+            control_plane_wg_ip
+            if (control_plane_wg_ip | default('') | length > 0)
+            else ('10.200.0.' ~ (groups['control_plane'].index(inventory_hostname) + 1))
+          }}
+
+    - name: Install wireguard-tools on all control-plane nodes
+      ansible.builtin.apt:
+        name:
+          - wireguard-tools
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure /etc/wireguard exists
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Generate persistent WireGuard keypair on each control-plane node
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          if [ ! -s /etc/wireguard/wg0.key ]; then
+            umask 077
+            wg genkey >/etc/wireguard/wg0.key
+            chmod 0600 /etc/wireguard/wg0.key
+          fi
+          wg pubkey </etc/wireguard/wg0.key >/etc/wireguard/wg0.pub
+          chmod 0644 /etc/wireguard/wg0.pub
+        executable: /bin/bash
+      args:
+        creates: /etc/wireguard/wg0.pub
+
+    - name: Slurp control-plane WireGuard keys into hostvars for mesh peering
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop:
+        - /etc/wireguard/wg0.key
+        - /etc/wireguard/wg0.pub
+      register: control_plane_preplay_wg_slurp
+      no_log: true
+
+    - name: Record WireGuard key facts for full-mesh template
+      ansible.builtin.set_fact:
+        control_plane_wg_private_key: "{{ control_plane_preplay_wg_slurp.results[0].content | b64decode | trim }}"
+        control_plane_wg_public_key: "{{ control_plane_preplay_wg_slurp.results[1].content | b64decode | trim }}"
+      no_log: true
+
+    - name: Enable IPv4 forwarding for WireGuard NAT relay
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-groupcloud-wg.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: "net.ipv4.ip_forward = 1\n"
+      notify: Apply IPv4 forwarding sysctl
+
+    - name: Render full-mesh WireGuard wg0 configuration across all control planes
+      ansible.builtin.template:
+        src: ../roles/control_plane/templates/wg0-cp.conf.j2
+        dest: /etc/wireguard/wg0.conf
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: Restart preplay WireGuard
+
+    - name: Ensure wg-quick@wg0 is enabled and started before serial k3s bootstrap
+      ansible.builtin.systemd_service:
+        name: wg-quick@wg0
+        enabled: true
+        state: started
+  handlers:
+    - name: Apply IPv4 forwarding sysctl
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/99-groupcloud-wg.conf
+      changed_when: true
+
+    - name: Restart preplay WireGuard
+      ansible.builtin.systemd_service:
+        name: wg-quick@wg0
+        state: restarted
+
 - name: Bootstrap groupcloud control plane (1 or 3 k3s servers with embedded etcd)
   hosts: control_plane
   become: true

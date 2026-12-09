@@ -1,11 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::Parser;
-use groupcloud_types::{AgentSyncRequest, AgentSyncResponse};
+use groupcloud_types::{AgentSyncRequest, AgentSyncResponse, WgInterfaceConfig};
 use tracing::{info, warn};
 
 use groupcloud_agent::config::AgentConfig;
@@ -42,6 +42,54 @@ fn detect_k3s_version() -> Option<String> {
         .next()
         .map(|l| normalize_k3s_version(l).to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn extract_url_scheme_and_port(base_url: &str) -> (&str, u16) {
+    let (scheme, rest) = base_url.split_once("://").unwrap_or(("http", base_url));
+    let host_port = rest.split('/').next().unwrap_or("");
+    let port = host_port
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(8443);
+    (scheme, port)
+}
+
+fn load_persisted_cp_urls(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn merge_cp_urls_from_wg(
+    current: &mut Vec<String>,
+    primary_url: &str,
+    wg_cfg: &WgInterfaceConfig,
+    persist_path: &Path,
+) {
+    let (scheme, port) = extract_url_scheme_and_port(primary_url);
+    let mut changed = false;
+    for peer in &wg_cfg.peers {
+        if !peer.is_control_plane {
+            continue;
+        }
+        if let Some(cp_ip) = peer.allowed_ips.iter().find_map(|c| c.strip_suffix("/32")) {
+            let candidate = format!("{scheme}://{cp_ip}:{port}");
+            if !current.contains(&candidate) {
+                current.push(candidate);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Ok(json) = serde_json::to_string_pretty(current) {
+            if let Some(parent) = persist_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(persist_path, json);
+        }
+        info!(cp_urls = ?current, "updated control-plane failover URL list from WireGuard topology");
+    }
 }
 
 async fn sync_with_failover(
@@ -108,7 +156,13 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(15))
         .build()
         .context("building HTTP client")?;
-    let cp_urls = cfg.effective_control_plane_urls();
+    let cp_urls_cache_path = cfg.state_dir.join("cp_urls.json");
+    let mut cp_urls = cfg.effective_control_plane_urls();
+    for u in load_persisted_cp_urls(&cp_urls_cache_path) {
+        if !u.is_empty() && !cp_urls.contains(&u) {
+            cp_urls.push(u);
+        }
+    }
 
     let mut poll_tick = tokio::time::interval(Duration::from_secs(cfg.poll_interval_secs.max(1)));
     let mut watchdog_tick =
@@ -156,6 +210,14 @@ async fn main() -> Result<()> {
                 };
 
                 if let Some(sync_resp) = sync_with_failover(&http, &cp_urls, &cfg.agent_token, &req).await {
+                    if let Some(ref wg_cfg) = sync_resp.wg_config {
+                        merge_cp_urls_from_wg(
+                            &mut cp_urls,
+                            &cfg.control_plane_url,
+                            wg_cfg,
+                            &cp_urls_cache_path,
+                        );
+                    }
                     match reconciler.reconcile_from_server(&sync_resp, Utc::now()) {
                         Ok(directives) => {
                             if let Some(k3s_up) = directives.k3s_upgrade {

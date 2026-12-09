@@ -129,6 +129,53 @@ pub fn parse_wg_latest_handshakes(stdout: &str) -> BTreeMap<String, i64> {
     map
 }
 
+/// Installs Linux kernel routes via `ip route replace <cidr> dev <interface>` for every peer
+/// `AllowedIPs` entry whose IPv4 `/16` prefix differs from the local interface's `/16` subnet
+/// (e.g. optional member `WireGuard` subnet `10.201.0.0/16` or member `/32` peers).
+fn ensure_wg_peer_routes(interface: &str, local_wg_ip: &str, cfg: &WgInterfaceConfig) {
+    let local_prefix: Option<[u8; 2]> = local_wg_ip
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(|ip| [ip.octets()[0], ip.octets()[1]]);
+    let mut seen = std::collections::BTreeSet::new();
+    for peer in &cfg.peers {
+        for cidr in &peer.allowed_ips {
+            let trimmed = cidr.trim();
+            let Some((ip_part, prefix_part)) = trimmed.split_once('/') else {
+                continue;
+            };
+            let Ok(ip) = ip_part.parse::<std::net::Ipv4Addr>() else {
+                continue;
+            };
+            let Ok(prefix) = prefix_part.parse::<u8>() else {
+                continue;
+            };
+            if prefix == 0 || prefix > 32 {
+                continue;
+            }
+            if local_prefix == Some([ip.octets()[0], ip.octets()[1]]) && prefix >= 16 {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                match run_cmd("ip", &["route", "replace", trimmed, "dev", interface]) {
+                    Ok(out) if !out.status.success() => {
+                        warn!(
+                            cidr = %trimmed,
+                            interface = %interface,
+                            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                            "ip route replace failed for WireGuard peer CIDR"
+                        );
+                    }
+                    Err(e) => {
+                        debug!(error = %e, cidr = %trimmed, "ip command unavailable for wg route");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Real Linux host implementation invoked by `groupcloud-agent` running as root under systemd.
 #[derive(Debug, Default)]
 pub struct LinuxSystemBackend {
@@ -293,9 +340,28 @@ fn cleanup_tmp_owned_by(dir: &Path, uid: u32) {
 }
 
 /// Opens or closes the dedicated `nftables` `lease_ssh` chain on workers so public TCP/22 is
-/// ONLY reachable while active public-IP leases exist.
+/// ONLY reachable while active public-IP leases exist. Checks current chain contents first so
+/// healthy sync ticks do not flush and reset the rate-limit token bucket every 10 seconds.
 fn reconcile_worker_lease_ssh_nft(open_public_ssh: bool) {
-    // Flush the dedicated chain unconditionally first.
+    let list = run_cmd(
+        "nft",
+        &["list", "chain", "inet", "groupcloud_filter", "lease_ssh"],
+    );
+    match list {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let has_rule = stdout.contains("tcp dport 22");
+            if open_public_ssh == has_rule {
+                return;
+            }
+        }
+        Err(e) => {
+            debug!(error = %e, "nft command unavailable; skipping lease_ssh chain sync");
+            return;
+        }
+        Ok(_) => {}
+    }
+
     let flush = run_cmd(
         "nft",
         &["flush", "chain", "inet", "groupcloud_filter", "lease_ssh"],
@@ -600,14 +666,13 @@ impl SystemBackend for LinuxSystemBackend {
             }
         }
 
-        // Write temp syncconf file in root-only runtime dir (0700) and apply atomically via `wg syncconf`.
+        // Write temp syncconf file atomically (0600) in root-only runtime dir (0700) and apply via `wg syncconf`.
         let stage_dir = Path::new("/run/groupcloud-agent");
         std::fs::create_dir_all(stage_dir)?;
         std::fs::set_permissions(stage_dir, std::fs::Permissions::from_mode(0o700))?;
         let tmp_conf = stage_dir.join(format!("{interface}-sync.conf"));
         let _guard = TempFileGuard::new(tmp_conf.clone());
-        std::fs::write(&tmp_conf, rendered.as_bytes())?;
-        std::fs::set_permissions(&tmp_conf, std::fs::Permissions::from_mode(0o600))?;
+        atomic_write(&tmp_conf, rendered.as_bytes(), 0o600)?;
 
         let tmp_str = tmp_conf
             .to_str()
@@ -619,6 +684,11 @@ impl SystemBackend for LinuxSystemBackend {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
+
+        // Ensure Linux kernel routes exist for any peer AllowedIPs outside the local /16
+        // interface subnet (e.g. optional member WireGuard 10.201.0.0/16 or 10.201.0.x/32),
+        // because `wg syncconf` does not update kernel routing tables.
+        ensure_wg_peer_routes(interface, &cfg.wg_ip, cfg);
 
         // Also persist `/etc/wireguard/<interface>.conf` with `Address` + `MTU` so reboots retain peers.
         let wg_quick_conf = format!(

@@ -4,6 +4,7 @@ PrivateKey = {{ control_plane_wg_private_key }}
 Address = {{ control_plane_effective_wg_ip }}/16
 ListenPort = {{ control_plane_wg_port }}
 MTU = 1380
+PostUp = ip route replace {{ control_plane_member_wg_subnet }} dev %i
 {% for peer_host in groups['control_plane'] %}
 {% if peer_host != inventory_hostname and hostvars[peer_host]['control_plane_wg_public_key'] is defined %}
 

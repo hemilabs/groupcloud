@@ -1622,6 +1622,7 @@ impl GroupcloudService {
             behind_nat,
             "enrolled node"
         );
+        let is_cp = token.spec.role == NodeRole::ControlPlane;
         Ok(EnrollResponse {
             node_name: raw_node_name,
             owner: token.spec.owner,
@@ -1635,6 +1636,12 @@ impl GroupcloudService {
             agent_binary_sha256: agent_sha256,
             daemon_binary_url,
             daemon_binary_sha256,
+            cluster_name: is_cp.then(|| self.config.cluster_name.clone()),
+            node_wg_subnet: is_cp.then(|| self.config.node_wg_subnet.clone()),
+            member_wg_subnet: is_cp.then(|| self.config.member_wg_subnet.clone()),
+            wg_port: is_cp.then_some(self.config.wg_port),
+            cp_ssh_port: is_cp.then_some(self.config.cp_ssh_port),
+            stale_device_days: is_cp.then_some(self.config.stale_device_days),
         })
     }
 

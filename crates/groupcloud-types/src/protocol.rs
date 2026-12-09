@@ -363,6 +363,20 @@ pub struct EnrollResponse {
     pub daemon_binary_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_binary_sha256: Option<String>,
+    /// Cluster metadata returned when enrolling an HA `ControlPlane` node so `join.sh` can
+    /// render `/etc/groupcloud/groupcloudd.env` and start `groupcloudd` + hardened CP `sshd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_wg_subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_wg_subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cp_ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_device_days: Option<u32>,
 }
 
 /// A single `WireGuard` peer entry desired on a node's `wg0` interface (or member `wg.conf`).
