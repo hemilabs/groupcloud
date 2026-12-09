@@ -5,11 +5,18 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use groupcloud_types::{AgentLeaseSpec, AgentSyncResponse, NodeRole};
+use groupcloud_types::{AgentLeaseSpec, AgentSyncResponse, NodeRole, WgInterfaceConfig};
+use groupcloud_wg::apply_relay_failover;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::os::SystemBackend;
+
+/// Handshake age threshold (seconds) after which a CP relay peer is considered stale and
+/// `groupcloud-agent` shifts `relay_cidrs` to the next healthy CP.
+pub const CP_RELAY_STALE_SECS: i64 = 45;
+/// Handshake recency window (seconds) for reporting active optional member `WireGuard` peers.
+pub const MEMBER_SEEN_WINDOW_SECS: i64 = 600;
 
 /// On-disk cache stored at `/var/lib/groupcloud/leases.json` so offline lease expiry works
 /// reliably across agent restarts and full control-plane disconnections.
@@ -18,6 +25,8 @@ pub struct LocalLeaseCache {
     pub active: BTreeMap<String, AgentLeaseSpec>,
     #[serde(default)]
     pub pending_cleaned: BTreeSet<String>,
+    #[serde(default)]
+    pub public_ssh_enabled: bool,
 }
 
 /// Optional verified self-upgrade instruction returned by `reconcile_from_server`.
@@ -52,10 +61,43 @@ pub fn normalize_k3s_version(raw: &str) -> &str {
     }
 }
 
-/// Manages local lease state, offline expiry enforcement, sshd toggle, and CP admin key sync.
+/// Selects the freshest healthy CP public key from `cfg.cp_relay_pubkeys` given observed
+/// `WireGuard` `latest-handshakes`. Falls back to the first CP when none have handshaked yet.
+pub fn select_healthy_relay_cp(
+    cfg: &WgInterfaceConfig,
+    handshakes: &BTreeMap<String, i64>,
+    now_epoch: i64,
+) -> Option<String> {
+    if cfg.cp_relay_pubkeys.is_empty() {
+        return None;
+    }
+    // Prefer the first CP whose latest handshake is within CP_RELAY_STALE_SECS.
+    for key in &cfg.cp_relay_pubkeys {
+        if let Some(&ts) = handshakes.get(key) {
+            if ts > 0 && now_epoch - ts <= CP_RELAY_STALE_SECS {
+                return Some(key.clone());
+            }
+        }
+    }
+    // Otherwise pick whichever CP has the most recent non-zero handshake, or default to first.
+    cfg.cp_relay_pubkeys
+        .iter()
+        .max_by_key(|k| handshakes.get(*k).copied().unwrap_or(0))
+        .filter(|k| handshakes.get(*k).copied().unwrap_or(0) > 0)
+        .cloned()
+        .or_else(|| cfg.cp_relay_pubkeys.first().cloned())
+}
+
+/// Manages local lease state, offline expiry enforcement, `sshd`/`nftables` toggle, `WireGuard`
+/// peer reconciliation + CP relay failover, and CP admin key sync.
 pub struct LeaseReconciler {
     role: NodeRole,
-    tailnet_ip: String,
+    wg_ip: String,
+    public_ssh_enabled: bool,
+    wg_interface: String,
+    wg_private_key_path: PathBuf,
+    last_wg_config: Option<WgInterfaceConfig>,
+    active_relay_cp: Option<String>,
     cache_path: PathBuf,
     current_version: String,
     current_k3s_version: Option<String>,
@@ -66,21 +108,32 @@ pub struct LeaseReconciler {
 impl LeaseReconciler {
     pub fn new(
         role: NodeRole,
-        tailnet_ip: String,
+        wg_ip: String,
         cache_path: PathBuf,
         current_version: String,
         backend: Arc<dyn SystemBackend>,
     ) -> Result<Self> {
         let cache = load_cache(&cache_path)?;
+        let public_ssh_enabled = role == NodeRole::ControlPlane || cache.public_ssh_enabled;
         Ok(Self {
             role,
-            tailnet_ip,
+            wg_ip,
+            public_ssh_enabled,
+            wg_interface: "wg0".to_string(),
+            wg_private_key_path: PathBuf::from("/etc/wireguard/wg0.key"),
+            last_wg_config: None,
+            active_relay_cp: None,
             cache_path,
             current_version,
             current_k3s_version: None,
             backend,
             cache,
         })
+    }
+
+    pub fn set_wireguard_paths(&mut self, interface: String, private_key_path: PathBuf) {
+        self.wg_interface = interface;
+        self.wg_private_key_path = private_key_path;
     }
 
     pub fn set_current_k3s_version(&mut self, version: Option<String>) {
@@ -99,9 +152,37 @@ impl LeaseReconciler {
         self.backend.reboot_required()
     }
 
+    pub fn read_ssh_host_pubkey(&self) -> Option<String> {
+        self.backend.read_ssh_host_pubkey()
+    }
+
+    /// Returns optional member `WireGuard` peer public keys that have handshaked recently on this CP.
+    pub fn seen_member_wg_keys(&self, now: DateTime<Utc>) -> Vec<String> {
+        if self.role != NodeRole::ControlPlane {
+            return Vec::new();
+        }
+        let Some(ref cfg) = self.last_wg_config else {
+            return Vec::new();
+        };
+        let Ok(handshakes) = self.backend.wg_latest_handshakes(&self.wg_interface) else {
+            return Vec::new();
+        };
+        let now_epoch = now.timestamp();
+        cfg.peers
+            .iter()
+            .filter(|p| p.is_member_peer)
+            .filter(|p| {
+                handshakes
+                    .get(&p.public_key)
+                    .is_some_and(|&ts| ts > 0 && now_epoch - ts <= MEMBER_SEEN_WINDOW_SECS)
+            })
+            .map(|p| p.public_key.clone())
+            .collect()
+    }
+
     /// Enforces local lease expiration WITHOUT contacting the control plane.
-    /// Guarantees expired leases leave no processes, sudoers, keys, accounts, or open sshd
-    /// even when the node is completely cut off from the control plane.
+    /// Guarantees expired leases leave no processes, sudoers, keys, accounts, open `sshd`, or open
+    /// public `nftables` TCP/22 rules even when completely cut off from the control plane.
     pub fn enforce_offline_expiry(&mut self, now: DateTime<Utc>) -> Result<Vec<String>> {
         let expired_names: Vec<String> = self
             .cache
@@ -123,7 +204,6 @@ impl LeaseReconciler {
             }
         }
 
-        // Only remove a Linux user if they hold NO other active leases on this box.
         let still_active_users: BTreeSet<String> = self
             .cache
             .active
@@ -139,11 +219,44 @@ impl LeaseReconciler {
         }
 
         let active_users: Vec<String> = still_active_users.into_iter().collect();
-        self.backend
-            .reconcile_sshd(self.role, &self.tailnet_ip, &active_users)?;
+        self.backend.reconcile_sshd(
+            self.role,
+            &self.wg_ip,
+            self.public_ssh_enabled,
+            &active_users,
+        )?;
         save_cache(&self.cache_path, &self.cache)?;
         info!(expired = ?expired_names, "enforced offline lease expiry");
         Ok(expired_names)
+    }
+
+    /// Evaluates `WireGuard` CP handshake freshness and shifts `relay_cidrs` to the next healthy CP
+    /// if the active relay CP handshake has gone stale (> 45s). Works even while offline from CP-1.
+    pub fn reconcile_wg_relay_failover(&mut self, now: DateTime<Utc>) -> Result<Option<String>> {
+        let Some(ref base_cfg) = self.last_wg_config else {
+            return Ok(None);
+        };
+        if base_cfg.relay_cidrs.is_empty() || base_cfg.cp_relay_pubkeys.len() <= 1 {
+            return Ok(None);
+        }
+        let handshakes = self.backend.wg_latest_handshakes(&self.wg_interface)?;
+        let chosen = select_healthy_relay_cp(base_cfg, &handshakes, now.timestamp());
+        if chosen != self.active_relay_cp {
+            let effective = apply_relay_failover(base_cfg, chosen.as_deref());
+            self.backend.reconcile_wireguard(
+                &self.wg_interface,
+                &self.wg_private_key_path,
+                &effective,
+            )?;
+            info!(
+                previous = ?self.active_relay_cp,
+                next = ?chosen,
+                "failed over WireGuard NAT relay to healthy control plane"
+            );
+            self.active_relay_cp.clone_from(&chosen);
+            return Ok(chosen);
+        }
+        Ok(None)
     }
 
     /// Reconciles local host state against the desired state returned by `groupcloudd`.
@@ -154,7 +267,26 @@ impl LeaseReconciler {
     ) -> Result<ReconcileDirectives> {
         self.role = resp.role;
         if !resp.tailnet_ip.is_empty() {
-            self.tailnet_ip.clone_from(&resp.tailnet_ip);
+            self.wg_ip.clone_from(&resp.tailnet_ip);
+        }
+        self.public_ssh_enabled = resp.public_ssh_enabled;
+        self.cache.public_ssh_enabled = resp.public_ssh_enabled;
+
+        // 0. Reconcile kernel WireGuard peers (+ healthy CP relay selection).
+        if let Some(ref desired_wg) = resp.wg_config {
+            let handshakes = self
+                .backend
+                .wg_latest_handshakes(&self.wg_interface)
+                .unwrap_or_default();
+            let chosen = select_healthy_relay_cp(desired_wg, &handshakes, now.timestamp());
+            let effective = apply_relay_failover(desired_wg, chosen.as_deref());
+            self.backend.reconcile_wireguard(
+                &self.wg_interface,
+                &self.wg_private_key_path,
+                &effective,
+            )?;
+            self.last_wg_config = Some(desired_wg.clone());
+            self.active_relay_cp = chosen;
         }
 
         // Filter out any desired leases already expired by local clock or server clock.
@@ -166,7 +298,6 @@ impl LeaseReconciler {
             }
         }
 
-        // Drop pending_cleaned names that the server no longer considers desired.
         self.cache
             .pending_cleaned
             .retain(|name| !desired_map.contains_key(name));
@@ -188,8 +319,7 @@ impl LeaseReconciler {
             }
         }
 
-        // 2. Compute effective per-user view across all remaining desired leases
-        //    (if a user has two leases and either is privileged, privileged wins).
+        // 2. Compute effective per-user view across all remaining desired leases.
         let mut desired_by_user: BTreeMap<String, (u32, Vec<String>, bool)> = BTreeMap::new();
         for lease in desired_map.values() {
             let entry = desired_by_user
@@ -216,10 +346,14 @@ impl LeaseReconciler {
                 .ensure_leased_user(username, *uid, keys, *privileged)?;
         }
 
-        // 5. Update sshd state (on/off on workers; AllowUsers update on CP).
+        // 5. Update sshd + worker nftables lease_ssh state.
         let active_users: Vec<String> = desired_by_user.keys().cloned().collect();
-        self.backend
-            .reconcile_sshd(self.role, &self.tailnet_ip, &active_users)?;
+        self.backend.reconcile_sshd(
+            self.role,
+            &self.wg_ip,
+            self.public_ssh_enabled,
+            &active_users,
+        )?;
 
         // 6. On control-plane nodes, sync static gc-admin recovery keys.
         if self.role == NodeRole::ControlPlane {

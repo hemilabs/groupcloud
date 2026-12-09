@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base64::Engine;
 use chrono::{Duration, Utc};
-use groupcloud_agent::os::MockSystemBackend;
+use groupcloud_agent::os::{parse_wg_latest_handshakes, MockSystemBackend};
 use groupcloud_agent::reconciler::LeaseReconciler;
-use groupcloud_types::{sha256_bytes_hex, AgentLeaseSpec, AgentSyncResponse, NodeRole};
+use groupcloud_types::{
+    generate_wg_keypair, sha256_bytes_hex, AgentLeaseSpec, AgentSyncResponse, NodeRole,
+    WgInterfaceConfig, WgPeerConfig,
+};
 
 fn make_ed25519_key(seed: u8) -> String {
     let mut wire = Vec::new();
@@ -63,6 +67,7 @@ fn worker_lease_lifecycle_and_offline_expiry_across_restart() {
 
     let snap = backend.snapshot();
     assert!(snap.sshd_running);
+    assert!(!snap.public_ssh_nft_open);
     let dropin = snap.sshd_dropin.expect("dropin");
     assert!(dropin.contains("ListenAddress 100.64.0.10"));
     assert!(dropin.contains("AllowUsers bob"));
@@ -279,4 +284,207 @@ fn k3s_upgrade_directive_and_mock_backend_application() {
         snap.upgraded_k3s_install_url.as_deref(),
         Some("https://get.k3s.io")
     );
+}
+
+#[test]
+fn public_worker_opens_and_closes_public_ssh_and_nftables_on_lease_and_offline_expiry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_path = tmp.path().join("leases.json");
+    let backend = Arc::new(MockSystemBackend::new());
+    let now = Utc::now();
+
+    let mut rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "10.200.1.5".to_string(),
+        cache_path,
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    let resp = AgentSyncResponse {
+        server_time: now,
+        role: NodeRole::Worker,
+        tailnet_ip: "10.200.1.5".to_string(),
+        public_ssh_enabled: true,
+        desired_leases: vec![AgentLeaseSpec {
+            lease_name: "lease-alice-1".to_string(),
+            username: "alice".to_string(),
+            uid: 10_000,
+            privileged: false,
+            ssh_public_keys: vec![make_ed25519_key(1)],
+            expires_at: now + Duration::hours(1),
+        }],
+        admin_ssh_keys: vec![],
+        wg_config: None,
+        target_agent_version: None,
+        target_agent_url: None,
+        target_agent_sha256: None,
+        target_k3s_version: None,
+    };
+    rec.reconcile_from_server(&resp, now).expect("reconcile");
+    let snap = backend.snapshot();
+    assert!(snap.sshd_running);
+    assert!(snap.public_ssh_nft_open);
+    assert!(snap
+        .sshd_dropin
+        .expect("dropin")
+        .contains("ListenAddress 0.0.0.0"));
+
+    // Offline expiry MUST close BOTH sshd and public nftables TCP/22!
+    let expired = rec
+        .enforce_offline_expiry(now + Duration::hours(2))
+        .expect("offline expiry");
+    assert_eq!(expired, vec!["lease-alice-1"]);
+    let snap_after = backend.snapshot();
+    assert!(!snap_after.sshd_running);
+    assert!(!snap_after.public_ssh_nft_open);
+}
+
+#[test]
+fn wireguard_reconcile_cp_relay_failover_and_member_seen_reporting() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MockSystemBackend::new());
+    let now = Utc::now();
+
+    let cp1_k = generate_wg_keypair().public_key;
+    let cp2_k = generate_wg_keypair().public_key;
+    let member_k = generate_wg_keypair().public_key;
+
+    let mut rec = LeaseReconciler::new(
+        NodeRole::Worker,
+        "10.200.1.10".to_string(),
+        tmp.path().join("leases.json"),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("reconciler");
+
+    let wg_cfg = WgInterfaceConfig {
+        wg_ip: "10.200.1.10".to_string(),
+        listen_port: 51820,
+        peers: vec![
+            WgPeerConfig {
+                public_key: cp1_k.clone(),
+                allowed_ips: vec![
+                    "10.200.0.1/32".to_string(),
+                    "10.200.1.11/32".to_string(),
+                    "10.201.0.0/16".to_string(),
+                ],
+                endpoint: Some("203.0.113.1:51820".to_string()),
+                persistent_keepalive_secs: Some(25),
+                is_control_plane: true,
+                is_member_peer: false,
+            },
+            WgPeerConfig {
+                public_key: cp2_k.clone(),
+                allowed_ips: vec!["10.200.0.2/32".to_string()],
+                endpoint: Some("203.0.113.2:51820".to_string()),
+                persistent_keepalive_secs: Some(25),
+                is_control_plane: true,
+                is_member_peer: false,
+            },
+        ],
+        relay_cidrs: vec!["10.200.1.11/32".to_string(), "10.201.0.0/16".to_string()],
+        cp_relay_pubkeys: vec![cp1_k.clone(), cp2_k.clone()],
+    };
+
+    // Initially CP-1 has a fresh handshake -> relay CIDRs stay on CP-1.
+    let mut hs = BTreeMap::new();
+    hs.insert(cp1_k.clone(), now.timestamp() - 5);
+    hs.insert(cp2_k.clone(), now.timestamp() - 5);
+    backend.set_wg_handshakes(hs);
+
+    let resp = AgentSyncResponse {
+        server_time: now,
+        role: NodeRole::Worker,
+        tailnet_ip: "10.200.1.10".to_string(),
+        public_ssh_enabled: false,
+        desired_leases: vec![],
+        admin_ssh_keys: vec![],
+        wg_config: Some(wg_cfg),
+        target_agent_version: None,
+        target_agent_url: None,
+        target_agent_sha256: None,
+        target_k3s_version: None,
+    };
+    rec.reconcile_from_server(&resp, now).expect("reconcile");
+    let snap = backend.snapshot().wg_config.expect("wg applied");
+    assert!(snap
+        .peers
+        .iter()
+        .find(|p| p.public_key == cp1_k)
+        .expect("cp1")
+        .allowed_ips
+        .contains(&"10.200.1.11/32".to_string()));
+
+    // CP-1 goes silent (handshake > 45s old) while CP-2 is fresh -> offline watchdog fails over!
+    let mut hs_fail = BTreeMap::new();
+    hs_fail.insert(cp1_k.clone(), now.timestamp() - 120);
+    hs_fail.insert(cp2_k.clone(), now.timestamp() - 3);
+    backend.set_wg_handshakes(hs_fail);
+
+    let switched = rec
+        .reconcile_wg_relay_failover(now)
+        .expect("failover watchdog");
+    assert_eq!(switched.as_deref(), Some(cp2_k.as_str()));
+    let snap2 = backend.snapshot().wg_config.expect("wg failed over");
+    assert!(!snap2
+        .peers
+        .iter()
+        .find(|p| p.public_key == cp1_k)
+        .expect("cp1")
+        .allowed_ips
+        .contains(&"10.200.1.11/32".to_string()));
+    assert!(snap2
+        .peers
+        .iter()
+        .find(|p| p.public_key == cp2_k)
+        .expect("cp2")
+        .allowed_ips
+        .contains(&"10.200.1.11/32".to_string()));
+
+    // Verify `wg show latest-handshakes` parser and CP member seen_member_wg_keys reporting.
+    let parsed = parse_wg_latest_handshakes(&format!("{member_k}\t{}\n", now.timestamp() - 10));
+    assert_eq!(parsed.get(&member_k), Some(&(now.timestamp() - 10)));
+
+    let mut cp_rec = LeaseReconciler::new(
+        NodeRole::ControlPlane,
+        "10.200.0.1".to_string(),
+        tmp.path().join("cp-leases.json"),
+        "0.1.0".to_string(),
+        backend.clone(),
+    )
+    .expect("cp reconciler");
+    backend.set_wg_handshakes(parsed);
+    let cp_resp = AgentSyncResponse {
+        server_time: now,
+        role: NodeRole::ControlPlane,
+        tailnet_ip: "10.200.0.1".to_string(),
+        public_ssh_enabled: true,
+        desired_leases: vec![],
+        admin_ssh_keys: vec![],
+        wg_config: Some(WgInterfaceConfig {
+            wg_ip: "10.200.0.1".to_string(),
+            listen_port: 51820,
+            peers: vec![WgPeerConfig {
+                public_key: member_k.clone(),
+                allowed_ips: vec!["10.201.0.1/32".to_string()],
+                endpoint: None,
+                persistent_keepalive_secs: None,
+                is_control_plane: false,
+                is_member_peer: true,
+            }],
+            relay_cidrs: vec![],
+            cp_relay_pubkeys: vec![],
+        }),
+        target_agent_version: None,
+        target_agent_url: None,
+        target_agent_sha256: None,
+        target_k3s_version: None,
+    };
+    cp_rec
+        .reconcile_from_server(&cp_resp, now)
+        .expect("cp sync");
+    assert_eq!(cp_rec.seen_member_wg_keys(now), vec![member_k]);
 }

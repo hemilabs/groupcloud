@@ -857,6 +857,7 @@ dependencies = [
  "chrono",
  "clap",
  "groupcloud-types",
+ "groupcloud-wg",
  "reqwest",
  "serde",
  "serde_json",
