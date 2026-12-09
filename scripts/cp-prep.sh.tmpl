@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # groupcloud Stage-1 control-plane cloud-init prep script (SECRET-FREE).
 # Safe to paste into a provider's cloud-init User Data field during OS reinstall.
-# Prepares base OS packages, unattended-upgrades, Tailscale, and verified binaries
+# Prepares base OS packages, WireGuard, unattended-upgrades, and verified binaries
 # while keeping SSH open for your pasted SSH public key until `gcl clu finish` runs.
 set -euo pipefail
 
@@ -18,10 +18,10 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 
-log "Step 1/5: Installing base packages and enabling unattended security upgrades"
+log "Step 1/4: Installing base packages, WireGuard, and enabling unattended security upgrades"
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  ca-certificates curl jq nftables openssh-server sudo unattended-upgrades apt-listchanges >/dev/null
+  ca-certificates curl jq nftables openssh-server sudo unattended-upgrades apt-listchanges wireguard-tools >/dev/null
 
 cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
@@ -30,7 +30,7 @@ APT::Periodic::AutocleanInterval "7";
 EOF
 systemctl enable --now unattended-upgrades 2>/dev/null || true
 
-log "Step 2/5: Hardening SSH to pubkey-only while keeping bootstrap login open"
+log "Step 2/4: Hardening SSH to pubkey-only while keeping bootstrap login open"
 mkdir -p /etc/ssh/sshd_config.d /run/sshd
 chmod 0755 /run/sshd
 cat >/etc/ssh/sshd_config.d/05-groupcloud-prep.conf <<'EOF'
@@ -45,23 +45,18 @@ if /usr/sbin/sshd -t 2>/dev/null; then
   systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service 2>/dev/null || true
 fi
 
-log "Step 3/5: Installing Tailscale daemon (unauthenticated until gcl clu finish)"
-if ! command -v tailscale >/dev/null 2>&1; then
-  curl -fsSL https://tailscale.com/install.sh | sh
-fi
-systemctl enable --now tailscaled
-
-log "Step 4/5: Creating groupcloud directories"
+log "Step 3/4: Creating groupcloud directories"
 mkdir -p \
   /etc/groupcloud \
+  /etc/wireguard \
   /var/lib/groupcloud \
   /var/lib/groupcloud/scratch \
   /var/lib/groupcloudd/binaries \
   /etc/ssh/groupcloud_keys \
   /etc/rancher/k3s
-chmod 0700 /etc/groupcloud
+chmod 0700 /etc/groupcloud /etc/wireguard
 
-log "Step 5/5: Pre-fetching verified groupcloud release binaries (if configured)"
+log "Step 4/4: Pre-fetching verified groupcloud release binaries (if configured)"
 RAW_ARCH="$(uname -m)"
 case "${RAW_ARCH}" in
   x86_64|amd64) ARCH="x86_64" ;;
@@ -82,6 +77,8 @@ if [[ -n "${RELEASE_BASE_URL}" ]] && { [[ ! -x /usr/local/bin/groupcloudd ]] || 
     install -m 0755 -o root -g root "${TMPDIR_BIN}/groupcloud-agent-linux-${ARCH}" /usr/local/bin/groupcloud-agent
     install -m 0755 -o root -g root "${TMPDIR_BIN}/groupcloud-agent-linux-${ARCH}" \
       "/var/lib/groupcloudd/binaries/groupcloud-agent-${ARCH}"
+    install -m 0755 -o root -g root "${TMPDIR_BIN}/groupcloudd-linux-${ARCH}" \
+      "/var/lib/groupcloudd/binaries/groupcloudd-${ARCH}"
     log "Installed verified groupcloudd and groupcloud-agent binaries for ${ARCH}"
   else
     log "WARNING: could not fetch ${RELEASE_BASE_URL%/}/SHA256SUMS; gcl clu finish will supply binaries"

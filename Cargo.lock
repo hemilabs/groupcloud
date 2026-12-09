@@ -835,10 +835,13 @@ name = "groupcloud"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "chrono",
  "clap",
  "futures",
- "groupcloud-tailnet",
  "groupcloud-types",
+ "groupcloud-wg",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -865,21 +868,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "groupcloud-tailnet"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "groupcloud-types",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]
