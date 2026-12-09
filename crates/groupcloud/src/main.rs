@@ -4,8 +4,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use groupcloud_types::{
     decode_invite, ed25519_ssh_keypair_from_seed, generate_ed25519_ssh_keypair,
-    generate_wg_keypair, CpGatewayEndpoint, GatewayRequest, GatewayResponse, HealthSeverity,
-    LeaseTarget, MemberEnrollRequest, NodeRole, DEFAULT_LEASE_DAYS, DEFAULT_STALE_DEVICE_DAYS,
+    generate_wg_keypair, validate_device_name, CpGatewayEndpoint, GatewayRequest, GatewayResponse,
+    HealthSeverity, LeaseTarget, MemberEnrollRequest, NodeRole, DEFAULT_LEASE_DAYS,
+    DEFAULT_STALE_DEVICE_DAYS,
 };
 use groupcloud_wg::render_member_wg_quick_conf;
 
@@ -15,7 +16,7 @@ use groupcloud::cluster::{
 use groupcloud::config::CliConfig;
 use groupcloud::proxy::run_ssh_k8s_proxy;
 use groupcloud::self_update::{run_self_update, DEFAULT_SELF_UPDATE_BASE_URL};
-use groupcloud::ssh::{send_gateway_rpc, send_member_enroll_over_ssh};
+use groupcloud::ssh::{send_gateway_rpc, send_member_enroll_over_ssh, write_secret_file_atomic};
 use groupcloud::ssh_config::{
     ensure_user_ssh_include, lease_connect_addr, write_managed_ssh_files,
 };
@@ -745,22 +746,14 @@ async fn main() -> Result<()> {
         } => {
             let payload = decode_invite(invite).context("decoding invite string")?;
             let dev_name = device.clone().unwrap_or_else(default_device_name);
+            validate_device_name(&dev_name)
+                .map_err(|e| anyhow::anyhow!("invalid --device name: {e}"))?;
 
-            let cfg_dir = config_dir_for(&cfg_path);
-            std::fs::create_dir_all(&cfg_dir)?;
-            let device_key_path = cfg_dir.join("id_ed25519");
-            let device_pub_path = cfg_dir.join("id_ed25519.pub");
-
-            // Generate a dedicated permanent Ed25519 device keypair purely in Rust.
+            // Generate a dedicated permanent Ed25519 device keypair in memory first;
+            // only persist it after enrollment succeeds so a failed/expired invite never
+            // clobbers an existing working key on disk.
             let device_kp =
                 generate_ed25519_ssh_keypair(&format!("groupcloud-{}-{dev_name}", payload.cluster));
-            std::fs::write(&device_key_path, &device_kp.private_pem)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&device_key_path, std::fs::Permissions::from_mode(0o600))?;
-            }
-            std::fs::write(&device_pub_path, format!("{}\n", device_kp.public_key))?;
 
             let eph_kp = ed25519_ssh_keypair_from_seed(payload.seed, "groupcloud-invite");
             let enrolled = send_member_enroll_over_ssh(
@@ -769,10 +762,20 @@ async fn main() -> Result<()> {
                 ssh_args,
                 &MemberEnrollRequest {
                     device_name: dev_name,
-                    ssh_public_key: device_kp.public_key,
+                    ssh_public_key: device_kp.public_key.clone(),
                 },
             )
             .await?;
+
+            let cfg_dir = config_dir_for(&cfg_path);
+            std::fs::create_dir_all(&cfg_dir)?;
+            let device_key_path = cfg_dir.join("id_ed25519");
+            let device_pub_path = cfg_dir.join("id_ed25519.pub");
+            write_secret_file_atomic(&device_key_path, device_kp.private_pem.as_bytes())?;
+            write_secret_file_atomic(
+                &device_pub_path,
+                format!("{}\n", device_kp.public_key).as_bytes(),
+            )?;
 
             let primary = enrolled
                 .gateways
@@ -943,6 +946,8 @@ async fn main() -> Result<()> {
         } => {
             let cfg = load_effective_config(&cli)?;
             let dev_name = device.clone().unwrap_or_else(default_device_name);
+            validate_device_name(&dev_name)
+                .map_err(|e| anyhow::anyhow!("invalid --device name: {e}"))?;
             let wg_dir = config_dir_for(&cfg_path).join("wg");
             std::fs::create_dir_all(&wg_dir)?;
             let key_path = wg_dir.join(format!("{dev_name}.key"));
@@ -951,12 +956,7 @@ async fn main() -> Result<()> {
                 std::fs::read_to_string(&key_path)?.trim().to_string()
             } else {
                 let kp = generate_wg_keypair();
-                std::fs::write(&key_path, format!("{}\n", kp.private_key))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-                }
+                write_secret_file_atomic(&key_path, format!("{}\n", kp.private_key).as_bytes())?;
                 kp.private_key
             };
             let public_key = groupcloud_types::wg_public_from_private(&private_key)
@@ -989,15 +989,7 @@ async fn main() -> Result<()> {
 
             let rendered = render_member_wg_quick_conf(&private_key, &wg_cfg);
             if let Some(out_path) = output {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(out_path, &rendered)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600))?;
-                }
+                write_secret_file_atomic(out_path, rendered.as_bytes())?;
                 if !cli.json {
                     eprintln!(
                         "Wrote optional WireGuard config for {} ({}) to {}",
@@ -1024,6 +1016,8 @@ async fn main() -> Result<()> {
         } => {
             let cfg = load_effective_config(&cli)?;
             let dev_name = device.clone().unwrap_or_else(default_device_name);
+            validate_device_name(&dev_name)
+                .map_err(|e| anyhow::anyhow!("invalid --device name: {e}"))?;
             let key_path = config_dir_for(&cfg_path)
                 .join("wg")
                 .join(format!("{dev_name}.key"));
@@ -1048,15 +1042,7 @@ async fn main() -> Result<()> {
             };
             let rendered = render_member_wg_quick_conf(&private_key, &wg_cfg);
             if let Some(out_path) = output {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(out_path, &rendered)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600))?;
-                }
+                write_secret_file_atomic(out_path, rendered.as_bytes())?;
                 if !cli.json {
                     eprintln!("Wrote WireGuard config to {}", out_path.display());
                 }

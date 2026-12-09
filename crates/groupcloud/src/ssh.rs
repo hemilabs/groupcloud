@@ -1,22 +1,29 @@
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{bail, Context, Result};
 use groupcloud_types::{
-    CpGatewayEndpoint, GatewayRequest, GatewayResponse, MemberEnrollRequest, MemberEnrollResponse,
+    generate_secret_token, CpGatewayEndpoint, GatewayRequest, GatewayResponse, MemberEnrollRequest,
+    MemberEnrollResponse,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
 use crate::config::CliConfig;
 
-struct TempFileGuard {
+/// RAII guard that removes a temporary file when dropped.
+pub struct TempFileGuard {
     path: PathBuf,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
         Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -26,22 +33,65 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn write_secret_temp_file(prefix: &str, contents: &str) -> Result<TempFileGuard> {
-    let name = format!(
-        "{prefix}-{}-{:x}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    );
-    let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, contents.as_bytes())
-        .with_context(|| format!("writing temp file {}", path.display()))?;
+/// Writes `bytes` atomically to `path` with mode `0o600` (on Unix), creating the sibling temp
+/// file with `O_EXCL` (`create_new(true)`) and a CSPRNG suffix before writing any bytes so
+/// secret material is never world-readable or vulnerable to symlink clobbering.
+pub fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_file_atomic_with_mode(path, bytes, 0o600)
+}
+
+/// Atomically writes `bytes` to `path` via an `O_EXCL` sibling temp file with explicit Unix mode.
+pub fn write_file_atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid target path {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating dir {}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("groupcloud");
+    let suffix = &generate_secret_token()[..16];
+    let tmp_path = parent.join(format!(".{file_name}.{suffix}.tmp"));
+    let guard = TempFileGuard::new(tmp_path.clone());
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
     }
+    let mut f = opts
+        .open(&tmp_path)
+        .with_context(|| format!("creating temp file {}", tmp_path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("writing temp file {}", tmp_path.display()))?;
+    f.sync_all()
+        .with_context(|| format!("syncing temp file {}", tmp_path.display()))?;
+    drop(f);
+
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("renaming {} -> {}", tmp_path.display(), path.display()))?;
+    std::mem::forget(guard);
+    Ok(())
+}
+
+fn write_secret_temp_file(prefix: &str, contents: &str) -> Result<TempFileGuard> {
+    let suffix = &generate_secret_token()[..24];
+    let path = std::env::temp_dir().join(format!("{prefix}-{}-{suffix}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&path)
+        .with_context(|| format!("creating temp file {}", path.display()))?;
+    f.write_all(contents.as_bytes())
+        .with_context(|| format!("writing temp file {}", path.display()))?;
     Ok(TempFileGuard::new(path))
 }
 
@@ -51,6 +101,23 @@ fn known_hosts_line(endpoint: &CpGatewayEndpoint, host_pubkey: &str) -> String {
     } else {
         format!("[{}]:{} {host_pubkey}\n", endpoint.host, endpoint.port)
     }
+}
+
+fn maybe_pin_known_hosts(
+    endpoint: &CpGatewayEndpoint,
+    ssh_extra_args: &[String],
+) -> Result<Option<TempFileGuard>> {
+    let has_kh_override = ssh_extra_args
+        .iter()
+        .any(|a| a.contains("UserKnownHostsFile") || a.contains("StrictHostKeyChecking"));
+    if has_kh_override {
+        return Ok(None);
+    }
+    endpoint
+        .host_pubkey
+        .as_deref()
+        .map(|pk| write_secret_temp_file("gcl-kh", &known_hosts_line(endpoint, pk)))
+        .transpose()
 }
 
 /// Builds an `ssh` `Command` targeting a specific control-plane `groupcloud` gateway endpoint.
@@ -86,7 +153,8 @@ pub fn build_ssh_command_for_endpoint(
         cmd.arg(extra);
     }
 
-    cmd.arg(format!("{}@{}", cfg.gateway_user, endpoint.host))
+    cmd.arg("--")
+        .arg(format!("{}@{}", cfg.gateway_user, endpoint.host))
         .arg(remote_cmd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -113,26 +181,13 @@ async fn send_gateway_rpc_single(
     endpoint: &CpGatewayEndpoint,
     req: &GatewayRequest,
 ) -> Result<GatewayResponse> {
-    // Only pin via temp known_hosts if the caller didn't pass explicit UserKnownHostsFile / StrictHostKeyChecking overrides.
-    let has_kh_override = cfg
-        .ssh_extra_args
-        .iter()
-        .any(|a| a.contains("UserKnownHostsFile") || a.contains("StrictHostKeyChecking"));
-    let kh_guard = if has_kh_override {
-        None
-    } else {
-        endpoint
-            .host_pubkey
-            .as_deref()
-            .map(|pk| write_secret_temp_file("gcl-kh", &known_hosts_line(endpoint, pk)))
-            .transpose()?
-    };
+    let kh_guard = maybe_pin_known_hosts(endpoint, &cfg.ssh_extra_args)?;
 
     let mut child = build_ssh_command_for_endpoint(
         cfg,
         endpoint,
         "rpc",
-        kh_guard.as_ref().map(|g| g.path.as_path()),
+        kh_guard.as_ref().map(TempFileGuard::path),
     )
     .spawn()
     .context("spawning ssh client for gateway RPC")?;
@@ -211,14 +266,7 @@ pub async fn send_member_enroll_over_ssh(
 
     let mut errors = Vec::new();
     for ep in gateways {
-        let kh_guard = if has_kh_override {
-            None
-        } else {
-            ep.host_pubkey
-                .as_deref()
-                .map(|pk| write_secret_temp_file("gcl-invite-kh", &known_hosts_line(ep, pk)))
-                .transpose()?
-        };
+        let kh_guard = maybe_pin_known_hosts(ep, ssh_extra_args)?;
 
         let mut cmd = Command::new("ssh");
         cmd.kill_on_drop(true)
@@ -244,7 +292,8 @@ pub async fn send_member_enroll_over_ssh(
         for extra in ssh_extra_args {
             cmd.arg(extra);
         }
-        cmd.arg(format!("groupcloud@{}", ep.host))
+        cmd.arg("--")
+            .arg(format!("groupcloud@{}", ep.host))
             .arg("enroll")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -281,10 +330,50 @@ pub async fn send_member_enroll_over_ssh(
     )
 }
 
-/// Spawns `ssh -T groupcloud@<cp> k8s-proxy` for multiplexed Kubernetes API tunneling.
-pub fn spawn_k8s_proxy_ssh(cfg: &CliConfig) -> Result<Child> {
-    build_ssh_command(cfg, "k8s-proxy")
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("spawning ssh client for k8s-proxy")
+/// Active SSH child for `gcl proxy`, keeping any pinned temporary `known_hosts` file alive.
+pub struct ProxySshSession {
+    pub child: Child,
+    pub endpoint: CpGatewayEndpoint,
+    _known_hosts_guard: Option<TempFileGuard>,
+}
+
+/// Spawns `ssh -T groupcloud@<cp> k8s-proxy` for multiplexed Kubernetes API tunneling,
+/// pinning the endpoint's SSH host key when configured and failing over across HA gateways.
+pub async fn spawn_k8s_proxy_ssh(cfg: &CliConfig) -> Result<ProxySshSession> {
+    let endpoints = cfg.effective_gateways();
+    if endpoints.is_empty() {
+        bail!("no control-plane gateway configured (run `gcl join <invite>` or `gcl init --gateway <host>`)");
+    }
+
+    // For multi-CP failover, probe endpoints with a lightweight Status RPC when multiple gateways
+    // are configured so we connect `k8s-proxy` to the first reachable CP.
+    let mut selected = endpoints[0].clone();
+    if endpoints.len() > 1 {
+        for ep in &endpoints {
+            if send_gateway_rpc_single(cfg, ep, &GatewayRequest::Status)
+                .await
+                .is_ok()
+            {
+                selected = ep.clone();
+                break;
+            }
+        }
+    }
+
+    let kh_guard = maybe_pin_known_hosts(&selected, &cfg.ssh_extra_args)?;
+    let child = build_ssh_command_for_endpoint(
+        cfg,
+        &selected,
+        "k8s-proxy",
+        kh_guard.as_ref().map(TempFileGuard::path),
+    )
+    .stderr(Stdio::inherit())
+    .spawn()
+    .context("spawning ssh client for k8s-proxy")?;
+
+    Ok(ProxySshSession {
+        child,
+        endpoint: selected,
+        _known_hosts_guard: kh_guard,
+    })
 }

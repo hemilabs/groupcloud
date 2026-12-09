@@ -9,7 +9,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::validation::validate_ssh_public_key;
+use crate::validation::{validate_host_or_ip, validate_ssh_public_key};
 
 /// Canonical prefix for v1 groupcloud invite strings.
 pub const INVITE_PREFIX_V1: &str = "gc1_";
@@ -140,12 +140,10 @@ impl InvitePayload {
             });
         }
         for gw in &self.gateways {
-            if gw.host.trim().is_empty()
-                || gw.host.chars().any(|c| c.is_control() || c.is_whitespace())
-            {
+            if validate_host_or_ip(&gw.host).is_err() {
                 return Err(InviteCodecError::InvalidField {
                     field: "gateways.host",
-                    reason: "must be non-empty without whitespace or control characters",
+                    reason: "must be a valid IPv4, IPv6, or RFC-1123 hostname",
                 });
             }
             if gw.port == 0 {

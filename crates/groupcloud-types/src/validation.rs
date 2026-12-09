@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use base64::Engine;
 use thiserror::Error;
@@ -79,6 +79,8 @@ pub enum ValidationError {
     InvalidWgKey(String),
     #[error("invalid IPv4 address '{0}'")]
     InvalidIpv4(String),
+    #[error("invalid host or IP address '{0}'")]
+    InvalidHost(String),
     #[error("invalid network endpoint '{0}'")]
     InvalidEndpoint(String),
     #[error("invalid version string '{0}': must be 1..=128 ASCII chars in [A-Za-z0-9._+-]")]
@@ -195,6 +197,46 @@ pub fn validate_ipv4_addr(raw: &str) -> Result<Ipv4Addr, ValidationError> {
         .map_err(|_| ValidationError::InvalidIpv4(raw.to_string()))
 }
 
+/// Validates an IPv4 address, IPv6 address (with or without brackets), or RFC-1123 hostname.
+/// Rejects whitespace, control characters, leading hyphens, and SSH/config metacharacters.
+pub fn validate_host_or_ip(raw: &str) -> Result<String, ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(ValidationError::InvalidHost(raw.to_string()));
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return Ok(unbracketed.to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.ends_with('-') || trimmed.starts_with('.') {
+        return Err(ValidationError::InvalidHost(raw.to_string()));
+    }
+    let labels: Vec<&str> = trimmed.trim_end_matches('.').split('.').collect();
+    if labels.is_empty() {
+        return Err(ValidationError::InvalidHost(raw.to_string()));
+    }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(ValidationError::InvalidHost(raw.to_string()));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return Err(ValidationError::InvalidHost(raw.to_string()));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(ValidationError::InvalidHost(raw.to_string()));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Validates a `WireGuard` or SSH `host:port` endpoint string (rejecting whitespace/control chars).
 pub fn validate_endpoint(raw: &str) -> Result<String, ValidationError> {
     let trimmed = raw.trim();
@@ -205,9 +247,7 @@ pub fn validate_endpoint(raw: &str) -> Result<String, ValidationError> {
     let Some((host, port_str)) = trimmed.rsplit_once(':') else {
         return Err(ValidationError::InvalidEndpoint(raw.to_string()));
     };
-    if host.is_empty() {
-        return Err(ValidationError::InvalidEndpoint(raw.to_string()));
-    }
+    validate_host_or_ip(host).map_err(|_| ValidationError::InvalidEndpoint(raw.to_string()))?;
     let port: u16 = port_str
         .parse()
         .map_err(|_| ValidationError::InvalidEndpoint(raw.to_string()))?;

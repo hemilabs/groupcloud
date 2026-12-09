@@ -247,10 +247,16 @@ impl StateStore for KubeStateStore {
     async fn update_join_token_status(&self, token: &JoinToken) -> Result<JoinToken, StoreError> {
         let api: Api<JoinToken> = Api::all(self.client.clone());
         let name = token.metadata.name.clone().unwrap_or_default();
-        let patch = json!({ "status": token.status });
-        Ok(api
-            .patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch))
-            .await?)
+        let data = serde_json::to_vec(token).map_err(|e| StoreError::Conflict(e.to_string()))?;
+        api.replace_status(&name, &PostParams::default(), data)
+            .await
+            .map_err(|e| {
+                if is_already_exists(&e) {
+                    StoreError::Conflict(format!("join token '{name}' was concurrently modified"))
+                } else {
+                    e.into()
+                }
+            })
     }
 
     async fn list_nodes(&self) -> Result<Vec<ManagedNode>, StoreError> {
@@ -569,10 +575,18 @@ impl StateStore for KubeStateStore {
     ) -> Result<MemberInvite, StoreError> {
         let api: Api<MemberInvite> = Api::all(self.client.clone());
         let name = invite.metadata.name.clone().unwrap_or_default();
-        let patch = json!({ "status": invite.status });
-        Ok(api
-            .patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch))
-            .await?)
+        let data = serde_json::to_vec(invite).map_err(|e| StoreError::Conflict(e.to_string()))?;
+        api.replace_status(&name, &PostParams::default(), data)
+            .await
+            .map_err(|e| {
+                if is_already_exists(&e) {
+                    StoreError::Conflict(format!(
+                        "member invite '{name}' was concurrently modified"
+                    ))
+                } else {
+                    e.into()
+                }
+            })
     }
 
     async fn list_wg_peers(&self) -> Result<Vec<WgPeer>, StoreError> {

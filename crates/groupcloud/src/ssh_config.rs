@@ -6,7 +6,12 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use groupcloud_types::{LeasePhase, LeaseSummary};
+use groupcloud_types::{
+    validate_host_or_ip, validate_member_name, validate_node_name, validate_ssh_public_key,
+    LeasePhase, LeaseSummary,
+};
+
+use crate::ssh::write_secret_file_atomic;
 
 /// Renders `~/.config/groupcloud/ssh_config` and `~/.config/groupcloud/known_hosts` for all
 /// active leases belonging to `member`.
@@ -14,12 +19,22 @@ use groupcloud_types::{LeasePhase, LeaseSummary};
 /// Uses `HostKeyAlias <node_name>.gc` on both `<node_name>.gc` and `dev.gc` so OpenSSH keys
 /// host-key verification on the actual node name — preventing `REMOTE HOST IDENTIFICATION HAS
 /// CHANGED` warnings whenever `dev.gc` moves to a newly leased box.
+///
+/// Strictly validates `member`, `node_name`, `connect_addr`, and `ssh_host_pubkey` to prevent
+/// OpenSSH config or `known_hosts` directive injection.
 pub fn render_managed_ssh_files(
     member: &str,
     identity_path: Option<&Path>,
     known_hosts_path: &Path,
     leases: &[LeaseSummary],
 ) -> (String, String) {
+    let mut cfg = String::from("# Managed by gcl. Do not edit manually.\n");
+    let mut kh = String::from("# Managed by gcl. Do not edit manually.\n");
+
+    if validate_member_name(member).is_err() {
+        return (cfg, kh);
+    }
+
     let now = Utc::now();
     let mut active: Vec<&LeaseSummary> = leases
         .iter()
@@ -37,33 +52,35 @@ pub fn render_managed_ssh_files(
             .then_with(|| a.node_name.cmp(&b.node_name))
     });
 
-    let mut cfg = String::from("# Managed by gcl. Do not edit manually.\n");
-    let mut kh = String::from("# Managed by gcl. Do not edit manually.\n");
-
     let mut seen_nodes = std::collections::HashSet::new();
     let mut dev_alias_written = false;
 
     for lease in active {
-        let Some(connect_addr) = lease_connect_addr(lease) else {
+        if validate_node_name(&lease.node_name).is_err() {
+            continue;
+        }
+        let Some(raw_addr) = lease_connect_addr(lease) else {
+            continue;
+        };
+        let Ok(connect_addr) = validate_host_or_ip(raw_addr) else {
             continue;
         };
         let host_alias = format!("{}.gc", lease.node_name);
-        let has_host_key = lease
+        let validated_hk = lease
             .ssh_host_pubkey
             .as_deref()
-            .is_some_and(|k| !k.trim().is_empty());
+            .and_then(|k| validate_ssh_public_key(k).ok());
+        let has_host_key = validated_hk.is_some();
 
         if seen_nodes.insert(lease.node_name.clone()) {
-            if let Some(ref hk) = lease.ssh_host_pubkey {
-                if !hk.trim().is_empty() {
-                    let _ = writeln!(kh, "{host_alias} {}", hk.trim());
-                }
+            if let Some(ref hk) = validated_hk {
+                let _ = writeln!(kh, "{host_alias} {hk}");
             }
             write_host_stanza(
                 &mut cfg,
                 &host_alias,
                 &host_alias,
-                connect_addr,
+                &connect_addr,
                 member,
                 identity_path,
                 known_hosts_path,
@@ -76,7 +93,7 @@ pub fn render_managed_ssh_files(
                 &mut cfg,
                 "dev.gc",
                 &host_alias,
-                connect_addr,
+                &connect_addr,
                 member,
                 identity_path,
                 known_hosts_path,
@@ -138,7 +155,8 @@ fn write_host_stanza(
     );
 }
 
-/// Writes `~/.config/groupcloud/ssh_config` and `~/.config/groupcloud/known_hosts`.
+/// Atomically writes `~/.config/groupcloud/ssh_config` and `~/.config/groupcloud/known_hosts`
+/// with mode `0o600`.
 pub fn write_managed_ssh_files(
     ssh_config_path: &Path,
     known_hosts_path: &Path,
@@ -148,22 +166,14 @@ pub fn write_managed_ssh_files(
 ) -> Result<()> {
     let (cfg, kh) = render_managed_ssh_files(member, identity_path, known_hosts_path, leases);
     for (path, content) in [(ssh_config_path, cfg), (known_hosts_path, kh)] {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating dir {}", parent.display()))?;
-        }
-        std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_secret_file_atomic(path, content.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(())
 }
 
 /// Idempotently prepends `Include "<managed_ssh_config>"` at the top of `user_ssh_config`
-/// (`~/.ssh/config`). Returns `true` if the file was modified.
+/// (`~/.ssh/config`) using atomic replacement. Returns `true` if the file was modified.
 pub fn ensure_user_ssh_include(user_ssh_config: &Path, managed_ssh_config: &Path) -> Result<bool> {
     let include_line = format!("Include \"{}\"", managed_ssh_config.display());
     let existing = if user_ssh_config.exists() {
@@ -192,12 +202,7 @@ pub fn ensure_user_ssh_include(user_ssh_config: &Path, managed_ssh_config: &Path
     } else {
         format!("{include_line}\n\n{existing}")
     };
-    std::fs::write(user_ssh_config, updated)
+    write_secret_file_atomic(user_ssh_config, updated.as_bytes())
         .with_context(|| format!("writing {}", user_ssh_config.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(user_ssh_config, std::fs::Permissions::from_mode(0o600));
-    }
     Ok(true)
 }

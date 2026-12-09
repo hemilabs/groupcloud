@@ -8,19 +8,19 @@ use chrono::{DateTime, Duration, Utc};
 use groupcloud_types::{
     constant_time_eq_hex, encode_invite, generate_ed25519_ssh_keypair, generate_secret_token,
     generate_wg_keypair, sha256_bytes_hex, sha256_hex, validate_device_name, validate_endpoint,
-    validate_lease_days, validate_member_name, validate_node_name, validate_site_name,
-    validate_ssh_public_key, validate_version_string, validate_wg_public_key, AgentLeaseSpec,
-    AgentSyncRequest, AgentSyncResponse, ClusterHealthReport, ClusterStatus, CpGatewayEndpoint,
-    DeviceKey, DeviceSummary, EnrollRequest, EnrollResponse, GatewayError, GatewayRequest,
-    GatewayResponse, HealthFinding, HealthSeverity, InvitePayload, InviteSummary, JoinToken,
-    JoinTokenSpec, JoinTokenStatus, Lease, LeasePhase, LeaseSpec, LeaseStatus, LeaseSummary,
-    LeaseTarget, ManagedNode, ManagedNodeSpec, ManagedNodeStatus, Member, MemberEnrollRequest,
-    MemberEnrollResponse, MemberInvite, MemberInviteSpec, MemberInviteStatus, MemberSpec,
-    MemberStatus, MemberSummary, MintedInvite, NodeJoinSnippet, NodePhase, NodeRole, NodeSummary,
-    ResourceQuotaSpec, WgClientConfigResponse, WgPeer, WgPeerSpec, WgPeerStatus, WgPeerSummary,
-    DEFAULT_INVITE_TTL_HOURS, DEFAULT_LEASE_DAYS, DEFAULT_MEMBER_WG_SUBNET, DEFAULT_NODE_WG_SUBNET,
-    DEFAULT_STALE_DEVICE_DAYS, DEFAULT_WG_PORT, MAX_INVITE_TTL_HOURS, MAX_LEASE_DAYS, MAX_UID,
-    MIN_UID,
+    validate_host_or_ip, validate_lease_days, validate_member_name, validate_node_name,
+    validate_site_name, validate_ssh_public_key, validate_version_string, validate_wg_public_key,
+    AgentLeaseSpec, AgentSyncRequest, AgentSyncResponse, ClusterHealthReport, ClusterStatus,
+    CpGatewayEndpoint, DeviceKey, DeviceSummary, EnrollRequest, EnrollResponse, GatewayError,
+    GatewayRequest, GatewayResponse, HealthFinding, HealthSeverity, InvitePayload, InviteSummary,
+    JoinToken, JoinTokenSpec, JoinTokenStatus, Lease, LeasePhase, LeaseSpec, LeaseStatus,
+    LeaseSummary, LeaseTarget, ManagedNode, ManagedNodeSpec, ManagedNodeStatus, Member,
+    MemberEnrollRequest, MemberEnrollResponse, MemberInvite, MemberInviteSpec, MemberInviteStatus,
+    MemberSpec, MemberStatus, MemberSummary, MintedInvite, NodeJoinSnippet, NodePhase, NodeRole,
+    NodeSummary, ResourceQuotaSpec, WgClientConfigResponse, WgPeer, WgPeerSpec, WgPeerStatus,
+    WgPeerSummary, DEFAULT_INVITE_TTL_HOURS, DEFAULT_LEASE_DAYS, DEFAULT_MEMBER_WG_SUBNET,
+    DEFAULT_NODE_WG_SUBNET, DEFAULT_STALE_DEVICE_DAYS, DEFAULT_WG_PORT, MAX_INVITE_TTL_HOURS,
+    MAX_LEASE_DAYS, MAX_UID, MIN_UID,
 };
 use groupcloud_wg::{
     build_member_wg_client_config, plan_node_interface, verify_mesh_invariants, MemberWgPeer,
@@ -167,6 +167,8 @@ pub struct GroupcloudService {
     sessions: SessionRegistry,
     /// Serializes single-use join token & member invite redemptions to eliminate TOCTOU races.
     enroll_lock: Arc<Mutex<()>>,
+    /// Serializes `WireGuard` IPAM allocations across concurrent node join / member WG requests.
+    wg_ipam_lock: Arc<Mutex<()>>,
     /// HTTP client used for optional degraded-cluster alert webhook dispatch.
     alert_http: reqwest::Client,
     /// Tracks the last alerted degraded finding fingerprint so webhooks fire only on transitions/changes.
@@ -184,6 +186,7 @@ impl GroupcloudService {
             config: Arc::new(config),
             sessions: SessionRegistry::new(),
             enroll_lock: Arc::new(Mutex::new(())),
+            wg_ipam_lock: Arc::new(Mutex::new(())),
             alert_http,
             last_alert_fingerprint: Arc::new(Mutex::new(None)),
         }
@@ -358,6 +361,11 @@ impl GroupcloudService {
             Ok(resp) => resp,
             Err(err) => GatewayResponse::Error(err.to_gateway_error()),
         }
+    }
+
+    /// Records `last_seen` on an enrolled SSH device (throttled to hourly CRD updates).
+    pub async fn touch_member_device_last_seen(&self, caller: &Member, device_name: Option<&str>) {
+        self.touch_device_last_seen(caller, device_name).await;
     }
 
     async fn touch_device_last_seen(&self, caller: &Member, device_name: Option<&str>) {
@@ -988,6 +996,8 @@ impl GroupcloudService {
                 .retain(|k| k != &removed.ssh_public_key);
         }
         self.store.replace_member(&member).await?;
+        // Terminate any active k8s-proxy sessions held by the revoked device immediately.
+        self.sessions.revoke(username).await;
         info!(member = %username, device = %device_name, "revoked member SSH device");
         Ok(username.to_string())
     }
@@ -1004,6 +1014,7 @@ impl GroupcloudService {
         let pubkey = validate_wg_public_key(wg_public_key)
             .map_err(|e| ServiceError::BadRequest(e.to_string()))?;
 
+        let _ipam_guard = self.wg_ipam_lock.lock().await;
         let crd_name = wg_peer_crd_name(&caller.spec.username, &dev);
         let all_peers = self.store.list_wg_peers().await?;
 
@@ -1167,6 +1178,21 @@ impl GroupcloudService {
             .get_member(username)
             .await?
             .ok_or_else(|| ServiceError::NotFound(format!("member '{username}' not found")))?;
+
+        if member.spec.admin && !member.spec.revoked {
+            let other_active_admin = self.store.list_members().await?.into_iter().any(|m| {
+                m.spec.username != username
+                    && m.spec.admin
+                    && !m.spec.revoked
+                    && !m.effective_ssh_keys().is_empty()
+            });
+            if !other_active_admin {
+                return Err(ServiceError::BadRequest(
+                    "refusing to revoke the last active admin member (would lock out the cluster)"
+                        .to_string(),
+                ));
+            }
+        }
 
         member.spec.revoked = true;
         let updated = self.store.replace_member(&member).await?;
@@ -1334,6 +1360,13 @@ impl GroupcloudService {
         }
         if let Some(ref hint) = node_name_hint {
             validate_node_name(hint).map_err(|e| ServiceError::BadRequest(e.to_string()))?;
+            if let Some(existing) = self.store.get_node(hint).await? {
+                if !existing.spec.retired {
+                    return Err(ServiceError::BadRequest(format!(
+                        "node '{hint}' already exists in cluster; retire it first or choose another name"
+                    )));
+                }
+            }
         }
         if role == NodeRole::ControlPlane && site == "home" {
             return Err(ServiceError::BadRequest(
@@ -1351,7 +1384,8 @@ impl GroupcloudService {
         let token_hash = sha256_hex(&raw_token);
         let token_name = format!("join-{}", Uuid::new_v4().simple());
 
-        // Allocate next unused WireGuard IPv4 address from node_subnet.
+        // Serialize WireGuard IPAM allocation to prevent duplicate IPs under concurrency.
+        let _ipam_guard = self.wg_ipam_lock.lock().await;
         let node_subnet = self.node_subnet()?;
         let mut used_ips: HashSet<Ipv4Addr> = HashSet::new();
         for n in self.store.list_nodes().await? {
@@ -1471,6 +1505,15 @@ impl GroupcloudService {
             .unwrap_or_else(|| sanitize_node_name(&req.hostname));
         validate_node_name(&raw_node_name).map_err(|e| ServiceError::BadRequest(e.to_string()))?;
 
+        // Refuse to overwrite an active or pending ManagedNode (e.g. control plane or another member's box).
+        if let Some(existing) = self.store.get_node(&raw_node_name).await? {
+            if !existing.spec.retired {
+                return Err(ServiceError::BadRequest(format!(
+                    "node '{raw_node_name}' already exists in cluster"
+                )));
+            }
+        }
+
         let arch = match req.arch.as_str() {
             "x86_64" | "amd64" => "x86_64",
             "aarch64" | "arm64" => "aarch64",
@@ -1502,6 +1545,12 @@ impl GroupcloudService {
             ),
             _ => None,
         };
+        let public_ip = match req.public_ip.as_deref() {
+            Some(ip) if !ip.trim().is_empty() => {
+                Some(validate_host_or_ip(ip).map_err(|e| ServiceError::BadRequest(e.to_string()))?)
+            }
+            _ => None,
+        };
         let wg_endpoint = match req.wg_endpoint.as_deref() {
             Some(ep) if !ep.trim().is_empty() => {
                 Some(validate_endpoint(ep).map_err(|e| ServiceError::BadRequest(e.to_string()))?)
@@ -1529,7 +1578,7 @@ impl GroupcloudService {
                 arch: Some(arch.to_string()),
                 tailnet_ip: wg_ip,
                 wg_public_key,
-                public_ip: req.public_ip.filter(|s| !s.trim().is_empty()),
+                public_ip,
                 wg_endpoint,
                 ssh_host_pubkey,
                 behind_nat,
@@ -1655,10 +1704,11 @@ impl GroupcloudService {
             }
         }
         if let Some(ref pub_ip) = req.public_ip {
-            let trimmed = pub_ip.trim();
-            if !trimmed.is_empty() && node.spec.public_ip.as_deref() != Some(trimmed) {
-                node.spec.public_ip = Some(trimmed.to_string());
-                spec_changed = true;
+            if let Ok(valid_ip) = validate_host_or_ip(pub_ip) {
+                if node.spec.public_ip.as_deref() != Some(valid_ip.as_str()) {
+                    node.spec.public_ip = Some(valid_ip);
+                    spec_changed = true;
+                }
             }
         }
         if let Some(ref ep) = req.wg_endpoint {

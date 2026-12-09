@@ -1429,3 +1429,96 @@ async fn stale_device_and_wg_peer_reaper_spares_last_admin_device() {
         .expect("alice");
     assert_eq!(alice.effective_ssh_keys().len(), 1);
 }
+
+#[tokio::test]
+async fn enrollment_blocks_node_overwrite_public_ip_injection_and_last_admin_removal() {
+    let (svc, _store, _tmp) = setup_service();
+    svc.ensure_bootstrap_admin("alice", vec![make_ed25519_key(1)], None)
+        .await
+        .expect("alice");
+    bootstrap_cp1(&svc).await;
+
+    // Refusing to remove the last active admin member.
+    let rm_resp = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberRemove {
+                username: "alice".to_string(),
+            },
+        )
+        .await;
+    assert!(matches!(rm_resp, GatewayResponse::Error(_)), "{rm_resp:?}");
+
+    // Add non-admin bob.
+    let _ = svc
+        .handle_gateway_rpc(
+            "alice",
+            GatewayRequest::MemberAdd {
+                username: "bob".to_string(),
+                ssh_public_keys: vec![make_ed25519_key(2)],
+                admin: false,
+                tailnet_email: None,
+                quota: None,
+            },
+        )
+        .await;
+
+    // Non-admin bob CANNOT mint a join token targeting existing control plane `cp-1`.
+    let dup_hint = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
+                site: "dc-1".to_string(),
+                region: None,
+                node_name_hint: Some("cp-1".to_string()),
+                ttl_hours: Some(1),
+            },
+        )
+        .await;
+    assert!(
+        matches!(dup_hint, GatewayResponse::Error(_)),
+        "{dup_hint:?}"
+    );
+
+    // Non-admin bob CANNOT overwrite `cp-1` by passing hostname="cp-1" at /enroll either.
+    let GatewayResponse::JoinSnippet(snip) = svc
+        .handle_gateway_rpc(
+            "bob",
+            GatewayRequest::NodeJoin {
+                role: NodeRole::Worker,
+                site: "dc-1".to_string(),
+                region: None,
+                node_name_hint: None,
+                ttl_hours: Some(1),
+            },
+        )
+        .await
+    else {
+        panic!("expected join snippet");
+    };
+    let tok = extract_join_token(&snip.cloud_init_script);
+    let overwrite_err = svc
+        .handle_enroll(EnrollRequest {
+            join_token: tok.clone(),
+            hostname: "cp-1".to_string(),
+            arch: "x86_64".to_string(),
+            tailnet_ip: snip.wg_ip.clone(),
+            ..Default::default()
+        })
+        .await;
+    assert!(overwrite_err.is_err(), "overwriting cp-1 must fail");
+
+    // Injected public_ip containing newline / SSH config directives MUST be rejected at /enroll.
+    let inject_err = svc
+        .handle_enroll(EnrollRequest {
+            join_token: tok,
+            hostname: "worker-safe".to_string(),
+            arch: "x86_64".to_string(),
+            tailnet_ip: snip.wg_ip,
+            public_ip: Some("198.51.100.5\nHost *\n  ProxyCommand sh".to_string()),
+            ..Default::default()
+        })
+        .await;
+    assert!(inject_err.is_err(), "injected public_ip must be rejected");
+}

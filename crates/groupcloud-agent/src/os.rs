@@ -231,16 +231,37 @@ fn run_cmd(prog: &str, args: &[&str]) -> Result<std::process::Output> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating dir {}", parent.display()))?;
     }
-    let tmp = path.with_extension("tmp.groupcloud");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing temp {}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {:o} on {}", mode, tmp.display()))?;
+    let suffix = &groupcloud_types::generate_secret_token()[..16];
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("groupcloud");
+    let tmp = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{file_name}.{suffix}.tmp"));
+    let guard = TempFileGuard::new(tmp.clone());
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .with_context(|| format!("creating temp {}", tmp.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("writing temp {}", tmp.display()))?;
+    f.sync_all()
+        .with_context(|| format!("syncing temp {}", tmp.display()))?;
+    drop(f);
     std::fs::rename(&tmp, path)
         .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+    std::mem::forget(guard);
     Ok(())
 }
 

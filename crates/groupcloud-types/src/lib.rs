@@ -30,10 +30,10 @@ pub use protocol::{
     WgClientConfigResponse, WgInterfaceConfig, WgPeerConfig, WgPeerSummary,
 };
 pub use validation::{
-    validate_device_name, validate_endpoint, validate_ipv4_addr, validate_lease_days,
-    validate_member_name, validate_node_name, validate_site_name, validate_ssh_public_key,
-    validate_uid, validate_version_string, validate_wg_public_key, ValidationError,
-    DEFAULT_INVITE_TTL_HOURS, DEFAULT_LEASE_DAYS, DEFAULT_MEMBER_WG_SUBNET, DEFAULT_NODE_WG_SUBNET,
-    DEFAULT_STALE_DEVICE_DAYS, DEFAULT_WG_PORT, MAX_INVITE_TTL_HOURS, MAX_LEASE_DAYS, MAX_UID,
-    MIN_UID,
+    validate_device_name, validate_endpoint, validate_host_or_ip, validate_ipv4_addr,
+    validate_lease_days, validate_member_name, validate_node_name, validate_site_name,
+    validate_ssh_public_key, validate_uid, validate_version_string, validate_wg_public_key,
+    ValidationError, DEFAULT_INVITE_TTL_HOURS, DEFAULT_LEASE_DAYS, DEFAULT_MEMBER_WG_SUBNET,
+    DEFAULT_NODE_WG_SUBNET, DEFAULT_STALE_DEVICE_DAYS, DEFAULT_WG_PORT, MAX_INVITE_TTL_HOURS,
+    MAX_LEASE_DAYS, MAX_UID, MIN_UID,
 };

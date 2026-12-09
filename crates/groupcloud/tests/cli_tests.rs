@@ -5,7 +5,9 @@ use groupcloud::cluster::{
 };
 use groupcloud::config::CliConfig;
 use groupcloud::proxy::{run_local_proxy_over_io, DuplexIo};
-use groupcloud::self_update::{lookup_sha256_in_sums, run_self_update_for_asset};
+use groupcloud::self_update::{
+    lookup_sha256_in_sums, run_self_update_for_asset, validate_release_base_url,
+};
 use groupcloud::ssh_config::{
     ensure_user_ssh_include, render_managed_ssh_files, write_managed_ssh_files,
 };
@@ -349,6 +351,27 @@ fn managed_ssh_config_uses_host_key_alias_and_idempotent_include() {
         .expect("write managed ssh files");
     assert!(ensure_user_ssh_include(&user_ssh, &ssh_cfg_path).expect("first include"));
     assert!(!ensure_user_ssh_include(&user_ssh, &ssh_cfg_path).expect("second include is noop"));
+
+    // Defense-in-depth: crafted public_ip containing newline / OpenSSH ProxyCommand injection
+    // MUST be dropped rather than interpolated into ssh_config!
+    let evil_leases = vec![LeaseSummary {
+        lease_name: "lease-evil".to_string(),
+        member: "alice".to_string(),
+        uid: 10_000,
+        node_name: "dc-box".to_string(),
+        tailnet_ip: Some("10.200.1.9".to_string()),
+        public_ip: Some("198.51.100.1\nHost *\n  ProxyCommand sh -c pwn".to_string()),
+        behind_nat: false,
+        ssh_host_pubkey: Some("ssh-ed25519 not-valid\n* evil".to_string()),
+        privileged: false,
+        phase: LeasePhase::Active,
+        expires_at: Utc::now() + Duration::days(1),
+    }];
+    let (evil_cfg, evil_kh) =
+        render_managed_ssh_files("alice", Some(&id_path), &kh_path, &evil_leases);
+    assert!(!evil_cfg.contains("ProxyCommand"), "{evil_cfg}");
+    assert!(!evil_cfg.contains("Host *"), "{evil_cfg}");
+    assert!(!evil_kh.contains("evil"), "{evil_kh}");
 }
 
 #[tokio::test]
@@ -403,6 +426,11 @@ async fn self_update_verifies_sha256_and_replaces_binary_atomically() {
         .await
         .expect("already current");
     assert!(msg2.contains("already up to date"));
+
+    // Non-loopback plaintext HTTP URLs MUST be rejected.
+    assert!(validate_release_base_url("http://example.com/releases").is_err());
+    assert!(validate_release_base_url("https://github.com/hemilabs/groupcloud/releases").is_ok());
+    assert!(validate_release_base_url("http://127.0.0.1:8080").is_ok());
 
     server.abort();
 }

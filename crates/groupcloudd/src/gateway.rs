@@ -119,6 +119,8 @@ async fn handle_enroll_member(
 #[derive(Deserialize)]
 struct SessionWaitQuery {
     member: String,
+    #[serde(default)]
+    device: Option<String>,
 }
 
 async fn handle_session_wait(
@@ -127,7 +129,12 @@ async fn handle_session_wait(
 ) -> Response {
     // If already revoked/unknown, return immediately so the bridge terminates.
     match state.service.get_active_member(&q.member).await {
-        Ok(Some(_)) => {}
+        Ok(Some(member)) => {
+            state
+                .service
+                .touch_member_device_last_seen(&member, q.device.as_deref())
+                .await;
+        }
         _ => return (StatusCode::GONE, "revoked").into_response(),
     }
     let mut rx = state.service.sessions().subscribe(&q.member).await;
@@ -364,7 +371,13 @@ pub async fn run_ssh_bridge(
         }
         "k8s-proxy" => {
             let duplex = DuplexIo::new(tokio::io::stdin(), tokio::io::stdout());
-            run_yamux_k8s_bridge(socket_path.to_path_buf(), member.to_string(), duplex).await
+            run_yamux_k8s_bridge_with_device(
+                socket_path.to_path_buf(),
+                member.to_string(),
+                device.map(str::to_string),
+                duplex,
+            )
+            .await
         }
         other => {
             anyhow::bail!("unsupported groupcloud SSH command: '{other}'");
@@ -397,6 +410,7 @@ pub async fn run_invite_enroll_bridge(
 }
 
 /// Runs the server side of a yamux multiplexed HTTP/1.1 Kubernetes proxy over any full-duplex
+/// Runs the yamux server side of `gcl proxy` over any bidirectional
 /// async stream (stdin/stdout in production, `tokio::io::duplex` in unit tests).
 pub async fn run_yamux_k8s_bridge<R, W>(
     socket_path: PathBuf,
@@ -407,15 +421,35 @@ where
     R: TokioRead + Unpin + Send + 'static,
     W: TokioWrite + Unpin + Send + 'static,
 {
+    run_yamux_k8s_bridge_with_device(socket_path, member, None, io).await
+}
+
+/// Variant of [`run_yamux_k8s_bridge`] that also records `last_seen` for `device`.
+pub async fn run_yamux_k8s_bridge_with_device<R, W>(
+    socket_path: PathBuf,
+    member: String,
+    device: Option<String>,
+    io: DuplexIo<R, W>,
+) -> Result<()>
+where
+    R: TokioRead + Unpin + Send + 'static,
+    W: TokioWrite + Unpin + Send + 'static,
+{
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(256);
     let mut conn = yamux::Connection::new(io, cfg, yamux::Mode::Server);
 
-    // Watch for instant member revocation in the background.
+    // Watch for instant member revocation in the background and record device last_seen.
     let wait_sock = socket_path.clone();
     let wait_member = member.clone();
+    let wait_device = device;
     let revoke_fut = async move {
-        let uri = format!("http://localhost/internal/session-wait?member={wait_member}");
+        let uri = match wait_device {
+            Some(ref dev) if !dev.is_empty() => {
+                format!("http://localhost/internal/session-wait?member={wait_member}&device={dev}")
+            }
+            _ => format!("http://localhost/internal/session-wait?member={wait_member}"),
+        };
         if let Ok(req) = hyper::Request::builder()
             .method("GET")
             .uri(uri)

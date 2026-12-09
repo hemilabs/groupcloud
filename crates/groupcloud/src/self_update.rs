@@ -1,28 +1,37 @@
 //! SHA-256-verified atomic `gcl self-update` from GitHub releases.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use groupcloud_types::sha256_bytes_hex;
+
+use crate::ssh::write_file_atomic_with_mode;
 
 /// Default release download base URL for `gcl self-update`.
 pub const DEFAULT_SELF_UPDATE_BASE_URL: &str =
     "https://github.com/hemilabs/groupcloud/releases/latest/download";
 
-struct TempFileGuard {
-    path: PathBuf,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
+/// Ensures `release_base_url` uses HTTPS unless targeting a local loopback test server.
+pub fn validate_release_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
     }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let host_port = rest.split('/').next().unwrap_or("");
+        let is_loopback = host_port == "127.0.0.1"
+            || host_port.starts_with("127.0.0.1:")
+            || host_port == "localhost"
+            || host_port.starts_with("localhost:")
+            || host_port == "[::1]"
+            || host_port.starts_with("[::1]:");
+        if is_loopback {
+            return Ok(trimmed.to_string());
+        }
     }
+    bail!(
+        "refusing insecure release URL '{raw}': gcl self-update requires https:// (loopback http:// allowed for local tests only)"
+    )
 }
 
 /// Returns the canonical release asset filename for the current OS and CPU architecture.
@@ -73,7 +82,7 @@ pub async fn run_self_update_for_asset(
     asset: &str,
     target_exe: &Path,
 ) -> Result<String> {
-    let base = release_base_url.trim_end_matches('/');
+    let base = validate_release_base_url(release_base_url)?;
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -115,27 +124,8 @@ pub async fn run_self_update_for_asset(
         bail!("SHA-256 verification failed for {asset}: expected {expected_sha}, got {actual_sha}");
     }
 
-    let parent = target_exe
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("invalid target path {}", target_exe.display()))?;
-    let tmp_path = parent.join(format!(".gcl-update-{}.tmp", std::process::id()));
-    let guard = TempFileGuard::new(tmp_path.clone());
-    std::fs::write(&tmp_path, &bytes)
-        .with_context(|| format!("writing temp binary {}", tmp_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::rename(&tmp_path, target_exe).with_context(|| {
-        format!(
-            "replacing {} with {}",
-            target_exe.display(),
-            tmp_path.display()
-        )
-    })?;
-    // Prevent Drop from deleting the renamed file if anything lingered.
-    std::mem::forget(guard);
+    write_file_atomic_with_mode(target_exe, &bytes, 0o755)
+        .with_context(|| format!("replacing {}", target_exe.display()))?;
 
     Ok(format!(
         "updated {} ({asset}, sha256={expected_sha})",
