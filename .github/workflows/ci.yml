@@ -93,7 +93,7 @@ jobs:
         run: python3 tests/integration/run_k3s_integration.py
 
   tier3-kvm-e2e:
-    name: Tier 3 — Rootless KVM + Headscale Multi-VM E2E
+    name: Tier 3 — Rootless KVM + Native WireGuard Multi-VM E2E
     runs-on: ubuntu-latest
     needs: tier2-k3s-integration
     timeout-minutes: 25
@@ -125,7 +125,7 @@ jobs:
           path: .e2e-cache
           key: ubuntu-noble-cloudimg-v1
 
-      - name: Run Tier 3 KVM + Headscale multi-VM E2E test
+      - name: Run Tier 3 KVM + Native WireGuard multi-VM E2E test
         run: |
           export PATH="$HOME/.local/bin:$PATH"
           python3 tests/e2e/run_kvm_e2e.py

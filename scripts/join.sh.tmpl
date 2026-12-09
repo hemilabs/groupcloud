@@ -105,6 +105,9 @@ table inet groupcloud_filter {
     ip protocol icmp accept
     ip6 nexthdr icmpv6 accept
 
+    # Block optional member WireGuard peers from internal CP daemon/etcd ports.
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} tcp dport { 8443, 2379, 2380 } drop
+
     # Permit cluster WireGuard mesh and k3s CNI overlay traffic.
     iifname "wg0" accept
     iifname "cni0" accept
@@ -178,9 +181,17 @@ systemctl enable wg-quick@wg0 2>/dev/null || true
 WG_PUBKEY="$(wg pubkey </etc/wireguard/wg0.key)"
 
 # Detect primary interface IPv4 address for public-IP datacenter nodes.
+# Route-probe the first CP WireGuard endpoint first so both public internet
+# and private/LAN test networks select the reachable interface IP.
 DETECTED_IP=""
 if [[ "${SITE}" != "home" ]]; then
-  DETECTED_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  FIRST_CP_IP="$(printf '%s' "${CP_PEERS_B64}" | base64 -d | awk -F'[=:]' '/^Endpoint[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print $2; exit}' || true)"
+  if [[ -n "${FIRST_CP_IP}" ]]; then
+    DETECTED_IP="$(ip -4 route get "${FIRST_CP_IP}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  fi
+  if [[ -z "${DETECTED_IP}" ]]; then
+    DETECTED_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  fi
 fi
 BEHIND_NAT="true"
 PUBLIC_IP=""

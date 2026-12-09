@@ -824,7 +824,7 @@ async fn main() -> Result<()> {
                 send_gateway_rpc(&cli_cfg, &GatewayRequest::Status).await
             {
                 if !st.gateways.is_empty() {
-                    cli_cfg.update_gateways(st.gateways);
+                    cli_cfg.merge_discovered_gateways(st.gateways);
                     let _ = cli_cfg.save(&cfg_path);
                 }
             }
@@ -882,7 +882,7 @@ async fn main() -> Result<()> {
                     cfg.default_namespace = Some(format!("gc-{}", st.caller));
                     cfg.member = Some(st.caller);
                     if !st.gateways.is_empty() {
-                        cfg.update_gateways(st.gateways);
+                        cfg.merge_discovered_gateways(st.gateways);
                     }
                 }
             }
@@ -988,9 +988,7 @@ async fn main() -> Result<()> {
             };
 
             let rendered = render_member_wg_quick_conf(&private_key, &wg_cfg);
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&wg_cfg)?);
-            } else if let Some(out_path) = output {
+            if let Some(out_path) = output {
                 if let Some(parent) = out_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -1000,13 +998,18 @@ async fn main() -> Result<()> {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600))?;
                 }
-                eprintln!(
-                    "Wrote optional WireGuard config for {} ({}) to {}",
-                    dev_name,
-                    wg_cfg.wg_ip,
-                    out_path.display()
-                );
-            } else {
+                if !cli.json {
+                    eprintln!(
+                        "Wrote optional WireGuard config for {} ({}) to {}",
+                        dev_name,
+                        wg_cfg.wg_ip,
+                        out_path.display()
+                    );
+                }
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&wg_cfg)?);
+            } else if output.is_none() {
                 print!("{rendered}");
             }
             return Ok(());
@@ -1044,9 +1047,7 @@ async fn main() -> Result<()> {
                 bail!("unexpected response from WgConfig");
             };
             let rendered = render_member_wg_quick_conf(&private_key, &wg_cfg);
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&wg_cfg)?);
-            } else if let Some(out_path) = output {
+            if let Some(out_path) = output {
                 if let Some(parent) = out_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -1056,8 +1057,13 @@ async fn main() -> Result<()> {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600))?;
                 }
-                eprintln!("Wrote WireGuard config to {}", out_path.display());
-            } else {
+                if !cli.json {
+                    eprintln!("Wrote WireGuard config to {}", out_path.display());
+                }
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&wg_cfg)?);
+            } else if output.is_none() {
                 print!("{rendered}");
             }
             return Ok(());

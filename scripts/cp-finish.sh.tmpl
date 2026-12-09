@@ -432,7 +432,6 @@ EOF
       --arg ssh_host_pubkey "${SSH_HOST_PUBKEY}" \
       '{
         wg_ip: $wg_ip,
-        tailnet_ip: $wg_ip,
         node_name: $node_name,
         wg_public_key: $wg_public_key,
         public_ip: $public_ip,
@@ -444,6 +443,7 @@ fi
 # PHASE == "lockdown"
 log "Applying final control-plane lockdown (hardened key-only SSH, nftables drop-all, lock vendor accounts)"
 WG_PORT="$(jq -r '.wg_port // 51820' "${CFG_FILE}")"
+NODE_API_PORT="$(jq -r '.node_api_port // 8443' "${CFG_FILE}")"
 NODE_WG_SUBNET="$(cfg_str '.node_wg_subnet')"
 MEMBER_WG_SUBNET="$(cfg_str '.member_wg_subnet')"
 NODE_WG_SUBNET="${NODE_WG_SUBNET:-10.200.0.0/16}"
@@ -492,6 +492,9 @@ table inet groupcloud_filter {
     ip protocol icmp accept
     ip6 nexthdr icmpv6 accept
 
+    # Block optional member WireGuard peers from internal CP daemon/etcd ports.
+    iifname "wg0" ip saddr ${MEMBER_WG_SUBNET} tcp dport { ${NODE_API_PORT}, 2379, 2380 } drop
+
     # Cluster WireGuard mesh and k3s CNI overlay traffic.
     iifname "wg0" accept
     iifname "cni0" accept
@@ -500,14 +503,14 @@ table inet groupcloud_filter {
 
     # WireGuard UDP peer handshakes.
     udp dport ${WG_PORT} accept
-
-    # Rate-limited key-only OpenSSH gateway + gc-admin recovery.
-    tcp dport 22 ct state new limit rate 15/minute burst 30 packets accept
 EOF
   jq -r '.extra_nft_input_rules[]? // empty' "${CFG_FILE}" | while IFS= read -r rule; do
     [[ -n "${rule}" ]] && printf '    %s\n' "${rule}"
   done
   cat <<EOF
+
+    # Rate-limited key-only OpenSSH gateway + gc-admin recovery.
+    tcp dport 22 ct state new limit rate 15/minute burst 30 packets accept
   }
 
   chain output {

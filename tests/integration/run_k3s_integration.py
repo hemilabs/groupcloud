@@ -186,11 +186,12 @@ class CleanupRegistry:
             shutil.rmtree(d, ignore_errors=True)
 
 
-def extract_join_token(script: str) -> str:
+def extract_script_var(script: str, var_name: str) -> str:
+    prefix = f"{var_name}='"
     for line in script.splitlines():
-        if line.startswith("JOIN_TOKEN='"):
-            return line[len("JOIN_TOKEN='") :].rstrip("'")
-    raise RuntimeError("JOIN_TOKEN not found in rendered join script")
+        if line.startswith(prefix):
+            return line[len(prefix) :].rstrip("'")
+    raise RuntimeError(f"{var_name} not found in rendered join script")
 
 
 def ensure_cp_image() -> None:
@@ -239,11 +240,15 @@ def main() -> int:
         tmp = cleanup.register_tempdir(Path(tempfile.mkdtemp(prefix="groupcloud-tier2-")))
         os.chmod(tmp, 0o755)
 
-        # 2. Generate ephemeral SSH keys (alice=admin, bob=member).
+        # 2. Generate ephemeral SSH keys (alice=admin, bob=member, worker host key).
         alice_key = tmp / "alice_ed25519"
         bob_key = tmp / "bob_ed25519"
-        for key_path in (alice_key, bob_key):
+        worker_host_key = tmp / "worker_host_ed25519"
+        for key_path in (alice_key, bob_key, worker_host_key):
             run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key_path)])
+        worker_host_pub = " ".join(
+            (tmp / "worker_host_ed25519.pub").read_text(encoding="utf-8").strip().split()[:2]
+        )
 
         # 3. Create isolated Docker bridge network and launch ephemeral k3s server.
         pid = os.getpid()
@@ -361,13 +366,18 @@ EOF
   --k3s-token tier2-k3s-token \\
   --kubeconfig /mnt/cfg/k3s-cp.yaml \\
   --agent-binaries-dir /var/lib/groupcloudd/binaries \\
-  --tailnet-provider mock \\
+  --node-wg-subnet 10.200.0.0/16 \\
+  --member-wg-subnet 10.201.0.0/16 \\
+  --wg-port 51820 \\
+  --cp-ssh-port {sshd_port} \\
   --bootstrap-admin alice \\
   --bootstrap-admin-key-file /mnt/cfg/alice_ed25519.pub \\
-  --bootstrap-admin-email alice@example.com \\
   --cp-node-name cp-1 \\
   --cp-site datacenter \\
-  --cp-tailnet-ip 127.0.0.1 \\
+  --cp-wg-ip 10.200.0.1 \\
+  --cp-wg-pubkey AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \\
+  --cp-public-ip 127.0.0.1 \\
+  --cp-ssh-host-pubkey-file /etc/ssh/ssh_host_ed25519_key.pub \\
   --cp-agent-token cp-secret-token \\
   --reconcile-interval-secs 5 &
 
@@ -411,8 +421,14 @@ exec /usr/sbin/sshd -D -e
         log("groupcloudd + real OpenSSH sshd gateway are ready.")
 
         # 5. Configure groupcloud CLI for alice (admin) and bob (member).
-        alice_cfg = tmp / "alice-config.json"
-        bob_cfg = tmp / "bob-config.json"
+        alice_dir = tmp / "alice"
+        bob_dir = tmp / "bob"
+        carol_dir = tmp / "carol"
+        for d in (alice_dir, bob_dir, carol_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        alice_cfg = alice_dir / "config.json"
+        bob_cfg = bob_dir / "config.json"
+        carol_cfg = carol_dir / "config.json"
         ssh_opts = [
             "--ssh-arg=-o",
             "--ssh-arg=StrictHostKeyChecking=no",
@@ -444,7 +460,14 @@ exec /usr/sbin/sshd -D -e
         assert st["caller"] == "alice" and st["is_admin"] is True, st
         log("Alice authenticated via real OpenSSH AuthorizedKeysCommand + ForceCommand.")
 
-        # Alice registers non-admin member bob.
+        doc_out = run_cmd(
+            [str(groupcloud_bin), "--config", str(alice_cfg), "--json", "doctor"]
+        ).stdout
+        doc = json.loads(doc_out)
+        assert "healthy" in doc and isinstance(doc.get("findings"), list), doc
+        log("Doctor WireGuard mesh health digest verified.")
+
+        # Alice registers non-admin member bob directly via `member add`.
         run_cmd(
             [
                 str(groupcloud_bin),
@@ -455,8 +478,6 @@ exec /usr/sbin/sshd -D -e
                 "bob",
                 "--ssh-key-file",
                 f"{bob_key}.pub",
-                "--email",
-                "bob@example.com",
             ]
         )
         run_cmd(
@@ -476,6 +497,113 @@ exec /usr/sbin/sshd -D -e
                 *ssh_opts,
             ]
         )
+
+        # 5b. 1-string SSH invite onboarding: alice invites carol -> carol runs `gcl join <gc1_...>`
+        # over real OpenSSH with pinned CP SSH host key verification (no StrictHostKeyChecking=no!).
+        inv_json = json.loads(
+            run_cmd(
+                [
+                    str(groupcloud_bin),
+                    "--config",
+                    str(alice_cfg),
+                    "--json",
+                    "member",
+                    "invite",
+                    "carol",
+                ]
+            ).stdout
+        )
+        invite_str = inv_json["invite_string"]
+        assert invite_str.startswith("gc1_"), inv_json
+
+        join_res = json.loads(
+            run_cmd(
+                [
+                    str(groupcloud_bin),
+                    "--config",
+                    str(carol_cfg),
+                    "--json",
+                    "join",
+                    invite_str,
+                    "--device",
+                    "carol-laptop",
+                    "--no-ssh-config",
+                ]
+            ).stdout
+        )
+        assert join_res["member"] == "carol" and join_res["device_name"] == "carol-laptop", join_res
+
+        # Replaying the single-use invite MUST fail.
+        replay_inv = run_cmd(
+            [
+                str(groupcloud_bin),
+                "--config",
+                str(tmp / "carol-replay" / "config.json"),
+                "join",
+                invite_str,
+                "--device",
+                "evil-replay",
+                "--no-ssh-config",
+            ],
+            check=False,
+        )
+        assert replay_inv.returncode != 0, "replayed invite string must fail"
+
+        # Carol authenticates with her newly enrolled device key (using pinned host key!).
+        carol_st = json.loads(
+            run_cmd([str(groupcloud_bin), "--config", str(carol_cfg), "--json", "status"]).stdout
+        )
+        assert carol_st["caller"] == "carol" and carol_st["is_admin"] is False, carol_st
+
+        # Device list records carol-laptop with last_seen populated.
+        carol_devs = json.loads(
+            run_cmd([str(groupcloud_bin), "--config", str(carol_cfg), "--json", "device", "list"]).stdout
+        )
+        assert any(d["name"] == "carol-laptop" and d.get("last_seen") for d in carol_devs), carol_devs
+        log("1-string `gcl member invite` -> `gcl join` over real SSH + pinned host key verified!")
+
+        # 5c. Optional member OS-level WireGuard enrollment (`gcl wg enroll|config|list|revoke`).
+        wg_conf_path = bob_dir / "wg-bob.conf"
+        wg_enr = json.loads(
+            run_cmd(
+                [
+                    str(groupcloud_bin),
+                    "--config",
+                    str(bob_cfg),
+                    "--json",
+                    "wg",
+                    "enroll",
+                    "--device",
+                    "bob-laptop",
+                    "--output",
+                    str(wg_conf_path),
+                ]
+            ).stdout
+        )
+        assert wg_enr["wg_ip"].startswith("10.201."), wg_enr
+        wg_conf_txt = wg_conf_path.read_text(encoding="utf-8")
+        assert "10.200.0.0/16" in wg_conf_txt and "127.0.0.1:51820" in wg_conf_txt, wg_conf_txt
+
+        wg_peers = json.loads(
+            run_cmd([str(groupcloud_bin), "--config", str(bob_cfg), "--json", "wg", "list"]).stdout
+        )
+        assert len(wg_peers) == 1 and wg_peers[0]["device_name"] == "bob-laptop", wg_peers
+
+        run_cmd(
+            [
+                str(groupcloud_bin),
+                "--config",
+                str(bob_cfg),
+                "wg",
+                "revoke",
+                "bob-laptop",
+            ]
+        )
+        wg_peers_after = json.loads(
+            run_cmd([str(groupcloud_bin), "--config", str(bob_cfg), "--json", "wg", "list"]).stdout
+        )
+        assert len(wg_peers_after) == 1 and wg_peers_after[0]["revoked"] is True, wg_peers_after
+        log("Optional member WireGuard enroll/config/list/revoke verified!")
 
         # Non-admin bob MUST be forbidden from adding members.
         denied = run_cmd(
@@ -605,33 +733,39 @@ spec:
         )
         log("kubectl over SSH yamux tunnel + Pod Security baseline + ResourceQuota verified!")
 
-        # 7. Node join snippet -> /enroll -> replay check -> /agent/sync -> lease create/renew.
+        # 7. Node join snippet -> /enroll (native WireGuard) -> replay check -> /agent/sync -> lease create/renew.
         join_script = run_cmd(
             [
                 str(groupcloud_bin),
                 "--config",
                 str(bob_cfg),
                 "node",
-                "join",
+                "init",
                 "--site",
-                "home",
+                "dc-east",
                 "--region",
                 "us",
                 "--name",
-                "worker-home-1",
+                "worker-dc-1",
                 "--raw",
             ]
         ).stdout
-        raw_tok = extract_join_token(join_script)
+        raw_tok = extract_script_var(join_script, "JOIN_TOKEN")
+        wg_ip = extract_script_var(join_script, "WG_IP")
+        assert wg_ip.startswith("10.200."), wg_ip
 
         status, enrolled = http_json(
             "POST",
             f"http://127.0.0.1:{node_api_port}/enroll",
             {
                 "join_token": raw_tok,
-                "hostname": "worker-home-1",
+                "hostname": "worker-dc-1",
                 "arch": "x86_64",
-                "tailnet_ip": "100.64.0.50",
+                "tailnet_ip": wg_ip,
+                "public_ip": "198.51.100.25",
+                "wg_endpoint": "198.51.100.25:51820",
+                "ssh_host_pubkey": worker_host_pub,
+                "behind_nat": False,
             },
         )
         assert status == 200 and enrolled["owner"] == "bob", (status, enrolled)
@@ -641,18 +775,18 @@ spec:
             f"http://127.0.0.1:{node_api_port}/enroll",
             {
                 "join_token": raw_tok,
-                "hostname": "worker-home-1",
+                "hostname": "worker-dc-1",
                 "arch": "x86_64",
-                "tailnet_ip": "100.64.0.50",
+                "tailnet_ip": wg_ip,
             },
         )
         assert replay_status == 401, replay_status
 
-        sync_status, _ = http_json(
+        sync_status, sync_resp = http_json(
             "POST",
             f"http://127.0.0.1:{node_api_port}/agent/sync",
             {
-                "node_name": "worker-home-1",
+                "node_name": "worker-dc-1",
                 "agent_version": "0.1.0",
                 "k3s_version": "v1.31.4+k3s1",
                 "active_leases": [],
@@ -661,7 +795,11 @@ spec:
             bearer=enrolled["agent_token"],
         )
         assert sync_status == 200, sync_status
+        assert sync_resp.get("public_ssh_enabled") is True, sync_resp
+        assert len(sync_resp.get("desired_leases", [])) == 0, sync_resp
+        assert len(sync_resp.get("wg_config", {}).get("peers", [])) >= 1, sync_resp
 
+        # Default lease create selects public-IP datacenter worker and generates managed ssh_config!
         lease_json = json.loads(
             run_cmd(
                 [
@@ -671,14 +809,33 @@ spec:
                     "--json",
                     "lease",
                     "create",
-                    "--own",
                     "--days",
                     "3",
                 ]
             ).stdout
         )
         lease_name = lease_json["lease_name"]
-        assert lease_json["node_name"] == "worker-home-1", lease_json
+        assert lease_json["node_name"] == "worker-dc-1", lease_json
+        assert lease_json.get("public_ip") == "198.51.100.25", lease_json
+
+        # Agent sync now includes the active lease alongside public_ssh_enabled=True!
+        sync2_status, sync2_resp = http_json(
+            "POST",
+            f"http://127.0.0.1:{node_api_port}/agent/sync",
+            {
+                "node_name": "worker-dc-1",
+                "agent_version": "0.1.0",
+                "k3s_version": "v1.31.4+k3s1",
+                "active_leases": [lease_name],
+                "cleaned_leases": [],
+            },
+            bearer=enrolled["agent_token"],
+        )
+        assert sync2_status == 200 and sync2_resp.get("public_ssh_enabled") is True, sync2_resp
+        assert any(l["lease_name"] == lease_name for l in sync2_resp.get("desired_leases", [])), sync2_resp
+        assert (bob_dir / "ssh_config").is_file(), "managed ssh_config should be written on lease create"
+        assert "Host dev.gc" in (bob_dir / "ssh_config").read_text(encoding="utf-8")
+
         run_cmd(
             [
                 str(groupcloud_bin),
@@ -691,7 +848,7 @@ spec:
                 "5",
             ]
         )
-        log(f"Enrolled worker-home-1 and created/renewed lease {lease_name}.")
+        log(f"Enrolled worker-dc-1 (WG {wg_ip}) and verified public-SSH lease {lease_name} + ssh_config.")
 
         # 8. Member revocation: immediately drops live proxy, SSH access, and running pods.
         run_cmd(

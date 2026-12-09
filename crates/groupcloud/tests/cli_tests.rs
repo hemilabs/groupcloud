@@ -109,9 +109,31 @@ fn config_roundtrip_multi_cp_gateways_and_kubeconfig_rendering() {
         member: Some("alice".to_string()),
     };
     cfg.save(&path).expect("save");
-    let loaded = CliConfig::load(&path).expect("load");
+    let mut loaded = CliConfig::load(&path).expect("load");
     assert_eq!(cfg, loaded);
     assert_eq!(loaded.effective_gateways().len(), 2);
+
+    // Merging discovered gateways keeps the working primary first, backfills host_pubkey,
+    // and appends additional HA control planes.
+    loaded.merge_discovered_gateways(vec![
+        CpGatewayEndpoint {
+            host: "203.0.113.1".to_string(),
+            port: 22,
+            host_pubkey: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPubKey1".to_string()),
+        },
+        CpGatewayEndpoint {
+            host: "203.0.113.3".to_string(),
+            port: 22,
+            host_pubkey: None,
+        },
+    ]);
+    assert_eq!(loaded.gateway_host, "203.0.113.1");
+    assert_eq!(loaded.effective_gateways().len(), 3);
+    assert_eq!(
+        loaded.effective_gateways()[0].host_pubkey.as_deref(),
+        Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPubKey1")
+    );
+    assert_eq!(loaded.effective_gateways()[2].host, "203.0.113.3");
 
     let kc = loaded.render_kubeconfig(None);
     assert!(kc.contains("server: http://127.0.0.1:16443"));

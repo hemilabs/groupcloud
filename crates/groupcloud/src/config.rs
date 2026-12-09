@@ -102,6 +102,26 @@ impl CliConfig {
         self.gateways = gateways;
     }
 
+    /// Merges control-plane gateways discovered from `Status` while preserving the
+    /// currently working primary gateway first (so DNS aliases, bastions, or local
+    /// port forwards are never clobbered) and appending additional HA CPs for failover.
+    pub fn merge_discovered_gateways(&mut self, discovered: Vec<CpGatewayEndpoint>) {
+        let mut merged = self.effective_gateways();
+        for ep in discovered {
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|cur| cur.host == ep.host && cur.port == ep.port)
+            {
+                if existing.host_pubkey.is_none() && ep.host_pubkey.is_some() {
+                    existing.host_pubkey = ep.host_pubkey;
+                }
+            } else {
+                merged.push(ep);
+            }
+        }
+        self.update_gateways(merged);
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| {
             format!(
