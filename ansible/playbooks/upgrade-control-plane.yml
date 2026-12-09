@@ -21,6 +21,9 @@
         - src: groupcloud-agent
           dest: >-
             {{ control_plane_agent_binaries_dir | default('/var/lib/groupcloudd/binaries') }}/groupcloud-agent-{{ control_plane_arch | default('x86_64') }}
+        - src: groupcloudd
+          dest: >-
+            {{ control_plane_agent_binaries_dir | default('/var/lib/groupcloudd/binaries') }}/groupcloudd-{{ control_plane_arch | default('x86_64') }}
       when: control_plane_local_bin_dir | default('') | length > 0
 
     - name: Restart groupcloudd and groupcloud-agent sequentially
@@ -33,8 +36,8 @@
 
     - name: Wait for groupcloudd healthz endpoint
       ansible.builtin.uri:
-        url: "http://{{ control_plane_tailnet_ip }}:{{ control_plane_node_api_port | default(8443) }}/healthz"
+        url: "http://{{ control_plane_wg_ip }}:{{ control_plane_node_api_port | default(8443) }}/healthz"
         status_code: 200
       retries: 15
       delay: 2
-      when: control_plane_tailnet_ip is defined
+      when: control_plane_wg_ip is defined

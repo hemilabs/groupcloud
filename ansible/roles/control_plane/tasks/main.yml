@@ -9,6 +9,7 @@
       - openssh-server
       - sudo
       - unattended-upgrades
+      - wireguard-tools
     state: present
     update_cache: true
 
@@ -27,75 +28,78 @@
     enabled: true
     state: started
 
-- name: Check whether tailscale is installed
+- name: Enable IPv4 forwarding for WireGuard NAT relay and k3s pods
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-groupcloud-wg.conf
+    mode: "0644"
+    content: "net.ipv4.ip_forward = 1\n"
+  notify: Reload sysctl
+
+- name: Apply sysctl settings immediately
   ansible.builtin.command:
-    cmd: which tailscale
-  register: control_plane_tailscale_check
-  failed_when: false
+    cmd: sysctl -p /etc/sysctl.d/99-groupcloud-wg.conf
   changed_when: false
 
-- name: Install tailscale if absent
-  ansible.builtin.shell:
-    cmd: set -o pipefail && curl -fsSL https://tailscale.com/install.sh | sh
-    executable: /bin/bash
-  when: control_plane_tailscale_check.rc != 0
-  changed_when: true
+- name: Resolve effective WireGuard IPv4 address for this control-plane host
+  ansible.builtin.set_fact:
+    control_plane_effective_wg_ip: >-
+      {{
+        control_plane_wg_ip
+        | default('10.200.0.' ~ ((groups['control_plane'].index(inventory_hostname) + 1) | string))
+      }}
 
-- name: Ensure tailscaled is enabled and running
+- name: Ensure /etc/wireguard directory exists
+  ansible.builtin.file:
+    path: /etc/wireguard
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Generate WireGuard keypair if absent
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      if [ ! -s /etc/wireguard/wg0.key ]; then
+        umask 077
+        wg genkey >/etc/wireguard/wg0.key
+        chmod 0600 /etc/wireguard/wg0.key
+      fi
+      wg pubkey </etc/wireguard/wg0.key >/etc/wireguard/wg0.pub
+      chmod 0644 /etc/wireguard/wg0.pub
+    executable: /bin/bash
+  changed_when: false
+
+- name: Read WireGuard private and public keys
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - /etc/wireguard/wg0.key
+    - /etc/wireguard/wg0.pub
+  register: control_plane_wg_keys_raw
+  no_log: true
+
+- name: Record WireGuard key facts for multi-CP mesh rendering
+  ansible.builtin.set_fact:
+    control_plane_wg_private_key: "{{ control_plane_wg_keys_raw.results[0].content | b64decode | trim }}"
+    control_plane_wg_public_key: "{{ control_plane_wg_keys_raw.results[1].content | b64decode | trim }}"
+  no_log: true
+
+- name: Render kernel WireGuard wg0 configuration for control-plane mesh
+  ansible.builtin.template:
+    src: wg0-cp.conf.j2
+    dest: /etc/wireguard/wg0.conf
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  notify: Restart wg0
+
+- name: Ensure wg-quick@wg0 service is enabled and running
   ansible.builtin.systemd_service:
-    name: tailscaled
+    name: wg-quick@wg0
     enabled: true
     state: started
-
-- name: Check current tailnet IPv4 address
-  ansible.builtin.command:
-    cmd: tailscale ip -4
-  register: control_plane_ts_ip_check
-  failed_when: false
-  changed_when: false
-
-- name: Build tailscale up arguments
-  ansible.builtin.set_fact:
-    control_plane_ts_up_argv: >-
-      {{
-        [
-          'tailscale', 'up',
-          '--authkey=' ~ control_plane_tailscale_auth_key,
-          '--accept-routes=false',
-          '--ssh=false',
-          '--hostname=' ~ inventory_hostname,
-        ]
-        + (
-          ['--login-server=' ~ control_plane_tailscale_login_server]
-          if (control_plane_tailscale_login_server | length > 0)
-          else []
-        )
-      }}
-  no_log: true
-
-- name: Join tailnet on control-plane host
-  ansible.builtin.command:
-    argv: "{{ control_plane_ts_up_argv }}"
-  when: >-
-    control_plane_ts_ip_check.rc != 0
-    or (control_plane_ts_ip_check.stdout | trim | length == 0)
-  no_log: true
-  changed_when: true
-
-- name: Resolve control-plane tailnet IPv4 address
-  ansible.builtin.command:
-    cmd: tailscale ip -4
-  register: control_plane_ts_ip_cmd
-  retries: 15
-  delay: 2
-  until: >-
-    control_plane_ts_ip_cmd.rc == 0
-    and (control_plane_ts_ip_cmd.stdout | trim | length > 0)
-  changed_when: false
-
-- name: Record control_plane_tailnet_ip fact
-  ansible.builtin.set_fact:
-    control_plane_tailnet_ip: "{{ control_plane_ts_ip_cmd.stdout_lines[0] | trim }}"
 
 - name: Create restricted groupcloud gateway user
   ansible.builtin.user:
@@ -154,6 +158,7 @@
     - { src: groupcloudd, dest: /usr/local/bin/groupcloudd }
     - { src: groupcloud-agent, dest: /usr/local/bin/groupcloud-agent }
     - { src: groupcloud-agent, dest: "{{ control_plane_agent_binaries_dir }}/groupcloud-agent-{{ control_plane_arch }}" }
+    - { src: groupcloudd, dest: "{{ control_plane_agent_binaries_dir }}/groupcloudd-{{ control_plane_arch }}" }
   when: control_plane_local_bin_dir | length > 0
   notify:
     - Restart groupcloudd
@@ -175,6 +180,8 @@
       install -m 0755 -o root -g root "${TMPDIR_BIN}/groupcloud-agent-linux-{{ control_plane_arch }}" /usr/local/bin/groupcloud-agent
       install -m 0755 -o root -g root "${TMPDIR_BIN}/groupcloud-agent-linux-{{ control_plane_arch }}" \
         "{{ control_plane_agent_binaries_dir }}/groupcloud-agent-{{ control_plane_arch }}"
+      install -m 0755 -o root -g root "${TMPDIR_BIN}/groupcloudd-linux-{{ control_plane_arch }}" \
+        "{{ control_plane_agent_binaries_dir }}/groupcloudd-{{ control_plane_arch }}"
     executable: /bin/bash
   when:
     - control_plane_local_bin_dir | length == 0
@@ -286,9 +293,11 @@
       {
         "node_name": "{{ inventory_hostname }}",
         "role": "control-plane",
-        "control_plane_url": "http://{{ control_plane_tailnet_ip }}:{{ control_plane_node_api_port }}",
+        "control_plane_url": "http://{{ control_plane_effective_wg_ip }}:{{ control_plane_node_api_port }}",
         "agent_token": "{{ control_plane_cp_agent_token }}",
-        "tailnet_ip": "{{ control_plane_tailnet_ip }}"
+        "tailnet_ip": "{{ control_plane_effective_wg_ip }}",
+        "wg_interface": "wg0",
+        "wg_private_key_path": "/etc/wireguard/wg0.key"
       }
   no_log: true
   notify: Restart groupcloud-agent
@@ -353,11 +362,6 @@
     validate: "/usr/sbin/sshd -t -f %s"
   notify: Restart sshd
 
-# On Ubuntu 24.04 (systemd 255), enabling ssh.service while ssh.service is
-# running creates Alias=sshd.service during daemon-reload and can transition
-# ssh.service to inactive (dead) with sshd orphaned in /system.slice/ssh.service.
-# Perform the ssh.socket -> standalone enabled ssh.service transition atomically
-# with ssh.service stopped before enabling and starting it.
 - name: Check ssh.socket and ssh.service unit state
   ansible.builtin.shell:
     cmd: |
@@ -409,7 +413,7 @@
     path: "{{ control_plane_gateway_socket }}"
     timeout: 60
 
-- name: Configure tailnet-only nftables firewall
+- name: Configure hardened WireGuard + rate-limited SSH nftables firewall
   ansible.builtin.template:
     src: nftables-cp.conf.j2
     dest: /etc/nftables.conf
@@ -437,9 +441,10 @@
   when: control_plane_lock_vendor_accounts
   failed_when: false
 
-- name: Report control-plane tailnet address and CLI next step
+- name: Report control-plane WireGuard address and CLI next step
   ansible.builtin.debug:
     msg: >-
-      Control-plane node {{ inventory_hostname }} is ready at tailnet IP
-      {{ control_plane_tailnet_ip }}. Connect with:
-      gcl init --gateway {{ control_plane_tailnet_ip }} --identity ~/.ssh/id_ed25519
+      Control-plane node {{ inventory_hostname }} is ready (wg0={{ control_plane_effective_wg_ip }},
+      public={{ control_plane_public_ip | default(ansible_host | default(inventory_hostname)) }}).
+      Connect with:
+      gcl init --gateway {{ control_plane_public_ip | default(ansible_host | default(inventory_hostname)) }} --identity ~/.ssh/id_ed25519
